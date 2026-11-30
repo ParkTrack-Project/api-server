@@ -21,6 +21,7 @@ from ..schemas.occupancy import (
     OccupancySeriesPoint,
     UpdateOccupancyRequest,
 )
+from ..services.snapshot_storage import public_observation_metadata
 
 router = APIRouter(prefix="/occupancy", tags=["Occupancy"])
 
@@ -99,7 +100,7 @@ def _serialize_obs(obs: OccupancyObservation, db: Session) -> OccupancyObservati
         confidence_level=obs.confidence_level.value if obs.confidence_level else None,
         observed_at=obs.observed_at,
         ingested_at=obs.ingested_at,
-        metadata=obs.metadata_json,
+        metadata=public_observation_metadata(obs.metadata_json),
         created_by_user_id=obs.created_by_user_id,
     )
 

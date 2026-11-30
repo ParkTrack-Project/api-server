@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, StringConstraints, field_validator
 
 
 DetectionStatus = Literal["success", "failed", "partial"]
 DetectionFeedbackRating = Literal["correct", "partially_correct", "incorrect"]
+MyDetectionRating = Literal["correct", "partially_correct", "incorrect", "unreviewed"]
 DetectionFeedbackErrorType = Literal[
     "false_positive_car",
     "false_negative_car",
@@ -134,12 +135,38 @@ class DetectorHealthResponse(BaseModel):
     items: list[DetectorHealthRow]
 
 
+def to_utc(value: datetime) -> datetime:
+    if value.utcoffset() is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+UTCDateTime = Annotated[datetime, AfterValidator(to_utc)]
+PageItem = TypeVar("PageItem")
+
+
+class Page(BaseModel, Generic[PageItem]):
+    items: list[PageItem]
+    next_cursor: str | None
+    has_more: bool
+
+
+class DetectionFeedbackSummary(BaseModel):
+    total: int
+    correct: int
+    partially_correct: int
+    incorrect: int
+
+
 class DetectionRun(BaseModel):
     detection_run_id: int
+    canonical_detection_run_id: int
     camera_id: int
     zone_id: int | None
-    started_at: datetime
-    finished_at: datetime | None
+    zone_ids: list[int]
+    observed_at: UTCDateTime
+    started_at: UTCDateTime
+    finished_at: UTCDateTime | None
     status: DetectionStatus
     processing_time_ms: int | None
     model_version: str | None
@@ -151,13 +178,18 @@ class DetectionRun(BaseModel):
     error_code: str | None
     error_message: str | None
     has_feedback: bool
+    my_rating: DetectionFeedbackRating | None
+    feedback_summary: DetectionFeedbackSummary | None = None
+    has_raw_snapshot: bool
+    has_annotated_snapshot: bool
+    has_labels: bool
     raw_snapshot_url: str | None
     annotated_snapshot_url: str | None
     yolo_labels_url: str | None
 
 
-class DetectionRunListResponse(BaseModel):
-    items: list[DetectionRun]
+class DetectionRunListResponse(Page[DetectionRun]):
+    pass
 
 
 class CreateDetectionFeedbackRequest(BaseModel):
@@ -171,25 +203,112 @@ class CreateDetectionFeedbackRequest(BaseModel):
 class CreateDetectionFeedbackResponse(BaseModel):
     feedback_id: int
     detection_run_id: int
-    created_at: datetime
+    created_at: UTCDateTime
+
+
+class PutDetectionFeedbackRequest(CreateDetectionFeedbackRequest):
+    expected_occupied_count: int | None = Field(None, strict=True, ge=0, le=2147483647)
+    expected_free_count: int | None = Field(None, strict=True, ge=0, le=2147483647)
+    comment: str | None = Field(None, max_length=4000)
 
 
 class DetectionFeedback(BaseModel):
     feedback_id: int
     detection_run_id: int
-    created_by_user_id: int
+    created_by_user_id: int | None
     created_by_email: str | None
     rating: DetectionFeedbackRating
     expected_occupied_count: int | None
     expected_free_count: int | None
     error_type: DetectionFeedbackErrorType | None
     comment: str | None
-    created_at: datetime
-    updated_at: datetime | None
+    created_at: UTCDateTime
+    updated_at: UTCDateTime | None
 
 
 class DetectionFeedbackListResponse(BaseModel):
     items: list[DetectionFeedback]
+
+
+class DetectionFeedbackWithRun(DetectionFeedback):
+    detection: DetectionRun
+
+
+ListName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+
+
+class CreateDetectionListRequest(BaseModel):
+    name: ListName
+    description: str | None = Field(None, max_length=2000)
+
+
+class UpdateDetectionListRequest(BaseModel):
+    name: ListName | None = None
+    description: str | None = Field(None, max_length=2000)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("name cannot be null")
+        return value
+
+
+class DetectionList(BaseModel):
+    list_id: int
+    owner_user_id: int
+    name: str
+    description: str | None
+    items_count: int
+    created_at: UTCDateTime
+    updated_at: UTCDateTime
+
+
+class DetectionListItem(BaseModel):
+    detection_run_id: int
+    added_at: UTCDateTime
+    detection: DetectionRun
+
+
+class AddDetectionListItemsRequest(BaseModel):
+    detection_run_ids: list[Annotated[int, Field(strict=True, gt=0, le=2147483647)]] = Field(
+        min_length=1, max_length=1000,
+    )
+
+
+class AddDetectionListItemsResponse(BaseModel):
+    added_count: int
+    already_exists_count: int
+    items_count: int
+
+
+class RemoveUnavailableItemsResponse(BaseModel):
+    removed_count: int
+
+
+class CreateDetectionExportRequest(BaseModel):
+    include_raw: bool = True
+    include_labels: bool = True
+    include_annotated: bool = False
+    include_manifest: bool = True
+    skip_missing: bool = False
+
+
+class DetectionExport(BaseModel):
+    export_id: int
+    list_id: int
+    status: Literal["queued", "processing", "completed", "failed", "expired"]
+    total_detections: int
+    processed_detections: int
+    skipped_detections: int
+    created_at: UTCDateTime
+    finished_at: UTCDateTime | None
+    expires_at: UTCDateTime | None
+    download_url: str | None
+    size_bytes: int | None
+    error_code: str | None
+    error_message: str | None
+    failed_detection_run_id: int | None
 
 
 class ForecastQualityMetrics(BaseModel):

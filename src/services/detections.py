@@ -6,9 +6,9 @@ from sqlalchemy.orm import Session, aliased
 
 from ..db_models import (
     Camera, DetectionFeedback as Feedback, DetectionRun as Run, GlobalRole,
-    OccupancyObservation as Observation, Partner, PartnerMembership, User,
+    OccupancyObservation as Observation, User,
 )
-from ..dependencies import get_effective_permissions, is_api_token_authenticated
+from ..dependencies import active_partner_ids_query, get_effective_permissions, is_api_token_authenticated
 from ..schemas.analytics import DetectionFeedback, DetectionFeedbackSummary, DetectionRun, to_utc
 from .analytics_pagination import api_error
 from .snapshot_storage import snapshot_reference_from_metadata
@@ -19,17 +19,11 @@ VARIANTS = ("raw", "annotated", "labels")
 FEEDBACK_ORDER = (Feedback.created_at.desc(), Feedback.feedback_id.desc())
 
 
-def camera_partner_ids(user: User):
-    return select(PartnerMembership.partner_id).join(Partner).where(
-        PartnerMembership.user_id == user.user_id, Partner.is_active.is_(True),
-    )
-
-
 def camera_scope(user: User):
     if user.global_role == GlobalRole.admin or is_api_token_authenticated(user):
         return Camera.camera_id.is_not(None)
     # Use the camera's current owner; observation partner IDs can be historical.
-    return Camera.partner_id.in_(camera_partner_ids(user))
+    return Camera.partner_id.in_(active_partner_ids_query(user))
 
 
 def require_person(user: User):

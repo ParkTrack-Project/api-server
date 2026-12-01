@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..db_models import Camera, DetectionFeedback as Feedback, DetectionRun as Run, GlobalRole, OccupancyObservation, User
-from ..dependencies import is_api_token_authenticated, require
+from ..dependencies import active_partner_ids_query, is_api_token_authenticated, require
 from ..schemas.analytics import (
     CreateDetectionFeedbackRequest, CreateDetectionFeedbackResponse, DetectionFeedback,
     DetectionFeedbackErrorType, DetectionFeedbackListResponse, DetectionFeedbackRating,
@@ -16,7 +16,7 @@ from ..schemas.analytics import (
 )
 from ..services.analytics_pagination import PeriodParams, api_error, paginate, period_filters
 from ..services.detections import (
-    DETECTION_STATUSES, FEEDBACK_ORDER, camera_partner_ids, camera_scope, can_view_feedback,
+    DETECTION_STATUSES, FEEDBACK_ORDER, camera_scope, can_view_feedback,
     get_detection, has_artifact, has_rating, latest_feedback, load_artifacts, lock_user,
     model_version_column, own_rating, require_person, resolve_run_ids, runs_query, serialize_feedback, serialize_runs,
     status_column, zone_matches,
@@ -120,7 +120,7 @@ def list_detections(current_user: AnalyticsUser, db: Db, params: Annotated[Regis
     if params.partner_id is not None:
         filters.append(Camera.partner_id == params.partner_id)
         if current_user.global_role != GlobalRole.admin and not is_api_token_authenticated(current_user):
-            allowed = db.scalar(select(literal(params.partner_id).in_(camera_partner_ids(current_user))))
+            allowed = db.scalar(select(literal(params.partner_id).in_(active_partner_ids_query(current_user))))
             if not allowed:
                 raise api_error(403, "Access to this partner is forbidden")
     if params.zone_id is not None:

@@ -16,10 +16,11 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from passlib.context import CryptContext
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .db_models import GlobalRole, PartnerMembership, User, UserPermission
+from .db_models import GlobalRole, Partner, PartnerMembership, User, UserPermission
 
 # ---------------------------------------------------------------------------
 # Конфигурация JWT
@@ -246,6 +247,12 @@ def _get_api_token_user(db: Session) -> User:
 
 def get_membership_permissions(membership: PartnerMembership) -> set[str]:
     return set(PARTNER_ROLE_PERMISSIONS.get(membership.user_role, frozenset()))
+
+
+def active_partner_ids_query(user: User):
+    return select(PartnerMembership.partner_id).join(Partner).where(
+        PartnerMembership.user_id == user.user_id, Partner.is_active.is_(True),
+    )
 
 
 def get_effective_permissions(user: User) -> set[str]:

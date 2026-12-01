@@ -21,7 +21,10 @@ from ..schemas.occupancy import (
     OccupancySeriesPoint,
     UpdateOccupancyRequest,
 )
+from ..schemas.sources import SourceErrorCode
+from ..services.detections import detection_status
 from ..services.snapshot_storage import public_observation_metadata
+from ..services.source_diagnostics import record_camera_ingestion
 
 router = APIRouter(prefix="/occupancy", tags=["Occupancy"])
 
@@ -455,6 +458,11 @@ async def create_observation(
                     "occupancy_updated_at": _to_utc_naive(body.observed_at),
                 },
             )
+
+        if body.source_type == "camera_cv" and zone_camera_id is not None:
+            metadata = body.metadata if isinstance(body.metadata, dict) else {}
+            error = SourceErrorCode.detection_failed if detection_status(metadata) == "failed" else None
+            record_camera_ingestion(db, zone_camera_id, current_user, error=error)
 
         db.commit()
 

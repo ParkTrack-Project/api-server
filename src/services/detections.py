@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import and_, case, func, select, tuple_
+from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.orm import Session, aliased
 
 from ..db_models import (
@@ -139,11 +139,28 @@ def has_rating(rating: str):
     ).exists()
 
 
+def _published_artifact_url(metadata, variant: str):
+    artifact = metadata["snapshots"][variant]
+    url = func.btrim(artifact["url"].astext)
+    # The public uploader emits an HTTPS base URL and a percent-encoded key.
+    # Reject embedded credentials, query strings, and encrypted object links.
+    return case((and_(
+        func.jsonb_typeof(artifact["url"]) == "string",
+        url.regexp_match(r"^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?/[a-zA-Z0-9._~%/+-]+$"),
+        url.not_ilike("%.aesgcm"),
+        func.nullif(artifact["encryption_key_id"].astext, "").is_(None),
+        func.nullif(artifact["key_id"].astext, "").is_(None),
+    ), url))
+
+
 def has_artifact(variant: str):
     member = aliased(Observation)
     return select(1).where(
         member.canonical_detection_run_id == Run.detection_run_id,
-        func.detection_artifact(member.metadata_json, variant).is_not(None),
+        or_(
+            _published_artifact_url(member.metadata_json, variant).is_not(None),
+            func.detection_artifact(member.metadata_json, variant).is_not(None),
+        ),
     ).exists()
 
 
@@ -208,21 +225,28 @@ class RunArtifacts:
     # This intentionally retains metadata only, never decrypted content.
     snapshots: dict[str, dict]
     observation_snapshots: dict[int, dict[str, dict]]
+    published_urls: dict[str, str]
+    observation_published_urls: dict[int, dict[str, str]]
 
     def metadata(self, observation_id: int | None = None) -> dict:
         return {"snapshots": self.snapshots | self.observation_snapshots.get(observation_id, {})}
 
+    def display_urls(self, detection_id: int, observation_id: int | None) -> dict[str, str]:
+        routes = {variant: _artifact_url(detection_id, variant) for variant in self.metadata(observation_id)["snapshots"]}
+        return routes | self.published_urls | self.observation_published_urls.get(observation_id, {})
+
 
 def load_artifacts(db: Session, run_ids: set[int]) -> dict[int, RunArtifacts]:
-    result = {run_id: RunArtifacts([], {}, {}) for run_id in run_ids}
+    result = {run_id: RunArtifacts([], {}, {}, {}, {}) for run_id in run_ids}
     if not run_ids:
         return result
 
     rows = db.execute(select(
         Observation.canonical_detection_run_id, Observation.observation_id, Observation.zone_id,
         Observation.metadata_json["snapshots"],
+        *(_published_artifact_url(Observation.metadata_json, variant) for variant in VARIANTS),
     ).where(Observation.canonical_detection_run_id.in_(run_ids)).order_by(Observation.observation_id))
-    for run_id, observation_id, zone_id, snapshots in rows:
+    for run_id, observation_id, zone_id, snapshots, *published_urls in rows:
         artifacts = result[run_id]
         artifacts.zone_ids.append(zone_id)
         valid = {variant: snapshots[variant] for variant in VARIANTS
@@ -230,9 +254,14 @@ def load_artifacts(db: Session, run_ids: set[int]) -> dict[int, RunArtifacts]:
         artifacts.observation_snapshots[observation_id] = valid
         for variant, reference in valid.items():
             artifacts.snapshots.setdefault(variant, reference)
+        urls = {variant: url for variant, url in zip(VARIANTS, published_urls) if url is not None}
+        artifacts.observation_published_urls[observation_id] = urls
+        for variant, url in urls.items():
+            artifacts.published_urls.setdefault(variant, url)
     for run_id, artifacts in result.items():
         artifacts.zone_ids = sorted(set(artifacts.zone_ids))
         artifacts.snapshots.update(artifacts.observation_snapshots.get(run_id, {}))
+        artifacts.published_urls.update(artifacts.observation_published_urls.get(run_id, {}))
     return result
 
 
@@ -267,7 +296,7 @@ def serialize_runs(db: Session, user: User, rows: list, *, frames: bool = True) 
         observed_at = run_time if frames else observation.observed_at
         metadata = observation.metadata_json if isinstance(observation.metadata_json, dict) else {}
         artifacts = artifacts_by_id[run_id]
-        snapshots = artifacts.metadata(None if frames else detection_id)["snapshots"]
+        urls = artifacts.display_urls(detection_id, None if frames else detection_id)
         item = DetectionRun(
             detection_run_id=detection_id, canonical_detection_run_id=run_id,
             camera_id=camera_id, zone_id=observation.zone_id, zone_ids=artifacts.zone_ids, observed_at=observed_at,
@@ -283,11 +312,11 @@ def serialize_runs(db: Session, user: User, rows: list, *, frames: bool = True) 
             error_code=_metadata_string(metadata_value(metadata, "error_code")),
             error_message=_metadata_string(metadata_value(metadata, "error_message", "error")),
             has_feedback=run_id in rated_runs, my_rating=my_ratings.get(run_id),
-            has_raw_snapshot="raw" in snapshots, has_annotated_snapshot="annotated" in snapshots,
-            has_labels="labels" in snapshots,
-            raw_snapshot_url=_artifact_url(detection_id, "raw") if "raw" in snapshots else None,
-            annotated_snapshot_url=_artifact_url(detection_id, "annotated") if "annotated" in snapshots else None,
-            yolo_labels_url=_artifact_url(detection_id, "labels") if "labels" in snapshots else None,
+            has_raw_snapshot="raw" in urls, has_annotated_snapshot="annotated" in urls,
+            has_labels="labels" in urls,
+            raw_snapshot_url=urls.get("raw"),
+            annotated_snapshot_url=urls.get("annotated"),
+            yolo_labels_url=urls.get("labels"),
         )
         if show_summary:
             counts = summaries.get(run_id, {})

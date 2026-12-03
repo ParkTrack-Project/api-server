@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
+from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -479,8 +480,11 @@ def test_original_artifact_download_contract(env, variant, suffix, mime, disposi
 def test_protected_links_empty_labels_and_no_raw_fallback(env):
     run = env.observe(metadata=env.artifacts(("labels", "annotated"), contents={"labels": b""}))
     item = env.req("GET", f"/detections/{run}").json()
-    assert item["yolo_labels_url"] == f"{BASE}/detections/{run}/labels"
-    assert item["annotated_snapshot_url"] == f"{BASE}/detections/{run}/snapshot?variant=annotated"
+    labels_url = urlsplit(item["yolo_labels_url"])
+    annotated_url = urlsplit(item["annotated_snapshot_url"])
+    assert labels_url.path == f"{BASE}/detections/{run}/labels"
+    assert annotated_url.path == f"{BASE}/detections/{run}/snapshot"
+    assert annotated_url.query == "variant=annotated"
     assert item["has_labels"] and item["has_annotated_snapshot"]
     assert item["raw_snapshot_url"] is None and not item["has_raw_snapshot"]
     assert env.req("GET", f"/detections/{run}/snapshot").status_code == 404
@@ -1034,3 +1038,59 @@ def test_application_lifespan_picks_up_durable_queue(env, monkeypatch):
             time.sleep(0.025)
         else:
             pytest.fail("The application worker did not process the queued export")
+
+
+def test_current_detector_links_are_returned_directly_for_each_variant(env):
+    variants = {"raw": "raw.jpg", "annotated": "annotated.jpg", "labels": "labels.txt"}
+    urls = {variant: f"https://objects.example.test/bucket/camera-snapshots/{filename}"
+            for variant, filename in variants.items()}
+    snapshot_metadata = {"snapshots": {
+        variant: {
+            "url": urls[variant],
+            "bucket": "public-artifacts",
+            "object_key": f"camera-snapshots/{filename}",
+            "variant": variant,
+            "content_type": "text/plain; charset=utf-8" if variant == "labels" else "image/jpeg",
+        }
+        for variant, filename in variants.items()
+    }}
+    run = env.observe(metadata=snapshot_metadata)
+    alias = env.observe(zone=2, metadata=snapshot_metadata)
+    for result in (
+        env.req("GET", f"/detections/{alias}").json(),
+        env.req("GET", "/cameras/1/detections").json()["items"][0],
+        env.req("GET", "/detections").json()["items"][0],
+    ):
+        assert result["canonical_detection_run_id"] == run
+        assert result["raw_snapshot_url"] == urls["raw"]
+        assert result["annotated_snapshot_url"] == urls["annotated"]
+        assert result["yolo_labels_url"] == urls["labels"]
+    assert env.req("GET", f"/detections/{alias}", user=3).status_code == 403
+    assert env.s3.reads == []
+
+
+def test_url_only_artifacts_participate_in_availability_filters(env):
+    url = "https://objects.example.test/bucket/raw%20frame.jpg"
+    run = env.observe(metadata={"snapshots": {"raw": {"url": url}}})
+    other = env.observe()
+    result = env.req("GET", "/detections?has_raw_snapshot=true&has_labels=false").json()["items"]
+    item, = result
+    assert item["detection_run_id"] == run
+    assert item["has_raw_snapshot"] is True and item["raw_snapshot_url"] == url
+    assert item["annotated_snapshot_url"] is None and item["yolo_labels_url"] is None
+    result = env.req("GET", "/detections?has_raw_snapshot=false").json()["items"]
+    assert [item["detection_run_id"] for item in result] == [other]
+
+
+@pytest.mark.parametrize("url", [
+    "https://username:secret@objects.example.test/raw.jpg",
+    "https://objects.example.test/raw.jpg?X-Amz-Signature=secret",
+    "https://objects.example.test/raw.jpg.aesgcm",
+    "javascript:alert(1)",
+    "",
+])
+def test_unsafe_or_encrypted_urls_are_not_advertised(env, url):
+    run = env.observe(metadata={"snapshots": {"raw": {"url": url}}})
+    result = env.req("GET", f"/detections/{run}").json()
+    assert result["raw_snapshot_url"] is None and result["has_raw_snapshot"] is False
+    assert env.req("GET", "/detections?has_raw_snapshot=true").json()["items"] == []

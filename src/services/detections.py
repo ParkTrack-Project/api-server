@@ -237,7 +237,7 @@ def load_artifacts(db: Session, run_ids: set[int]) -> dict[int, RunArtifacts]:
 
 
 def _artifact_url(detection_id: int, variant: str) -> str:
-    base = f"{ANALYTICS_PREFIX}/detections/{detection_id}"
+    base = f"https://api.parktrack.app{ANALYTICS_PREFIX}/detections/{detection_id}"
     return f"{base}/labels" if variant == "labels" else f"{base}/snapshot?variant={variant}"
 
 

@@ -19,11 +19,11 @@ VARIANTS = ("raw", "annotated", "labels")
 FEEDBACK_ORDER = (Feedback.created_at.desc(), Feedback.feedback_id.desc())
 
 
-def camera_scope(user: User):
+def camera_scope(user: User, permission: str = "analytics.view"):
     if user.global_role == GlobalRole.admin or is_api_token_authenticated(user):
         return Camera.camera_id.is_not(None)
     # Use the camera's current owner; observation partner IDs can be historical.
-    return Camera.partner_id.in_(active_partner_ids_query(user))
+    return Camera.partner_id.in_(active_partner_ids_query(user, permission))
 
 
 def require_person(user: User):
@@ -89,14 +89,14 @@ def runs_query(*, frames: bool = True):
     return statement.join(Camera, Camera.camera_id == Run.camera_id)
 
 
-def get_detection(db: Session, user: User, detection_id: int):
+def get_detection(db: Session, user: User, detection_id: int, permission: str = "analytics.view"):
     aliases = resolve_run_ids(db, {detection_id})
     if detection_id not in aliases:
         raise api_error(404, "Detection run not found")
     run_id = aliases[detection_id]
     statement = runs_query(frames=False).where(Run.detection_run_id == run_id)
     # Prefer the exact legacy observation, falling back to another member of the run.
-    row = db.execute(statement.add_columns(camera_scope(user)).order_by(
+    row = db.execute(statement.add_columns(camera_scope(user, permission)).order_by(
         (Observation.observation_id == detection_id).desc(), Observation.observation_id,
     ).limit(1)).first()
     if row is None:
@@ -114,7 +114,7 @@ def zone_matches(zone_id: int):
 
 
 def own_rating(user: User):
-    return select(Feedback.rating).where(
+    return select(Feedback.rating).where(latest_feedback(),
         Feedback.canonical_detection_run_id == Run.detection_run_id,
         Feedback.created_by_user_id == user.user_id,
     ).order_by(*FEEDBACK_ORDER).limit(1).scalar_subquery()
@@ -123,7 +123,7 @@ def own_rating(user: User):
 def latest_feedback():
     newer = aliased(Feedback)
     return and_(
-        Feedback.created_by_user_id.is_not(None),
+        Feedback.created_by_user_id.is_not(None), Feedback.deleted_at.is_(None),
         ~select(1).where(
             newer.canonical_detection_run_id == Feedback.canonical_detection_run_id,
             newer.created_by_user_id == Feedback.created_by_user_id,
@@ -276,7 +276,7 @@ def serialize_runs(db: Session, user: User, rows: list, *, frames: bool = True) 
         return []
     artifacts_by_id = load_artifacts(db, run_ids)
     rated_runs = set(db.scalars(select(Feedback.canonical_detection_run_id)
-        .where(Feedback.canonical_detection_run_id.in_(run_ids)).distinct()))
+        .where(Feedback.canonical_detection_run_id.in_(run_ids), Feedback.deleted_at.is_(None)).distinct()))
     my_ratings = dict(db.execute(select(Feedback.canonical_detection_run_id, Feedback.rating).where(
         Feedback.canonical_detection_run_id.in_(run_ids), Feedback.created_by_user_id == user.user_id,
         latest_feedback(),

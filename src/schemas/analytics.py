@@ -217,6 +217,8 @@ class DetectionFeedback(BaseModel):
     detection_run_id: int
     created_by_user_id: int | None
     created_by_email: str | None
+    created_by_name: str | None = None
+    is_read: bool | None = None
     rating: DetectionFeedbackRating
     expected_occupied_count: int | None
     expected_free_count: int | None
@@ -224,6 +226,18 @@ class DetectionFeedback(BaseModel):
     comment: str | None
     created_at: UTCDateTime
     updated_at: UTCDateTime | None
+
+
+class FeedbackIdsRequest(BaseModel):
+    feedback_ids: list[Annotated[int, Field(gt=0, le=2147483647)]] = Field(min_length=1, max_length=1000)
+
+
+class FeedbackReadStatusRequest(FeedbackIdsRequest):
+    is_read: bool
+
+
+class FeedbackMutationResponse(BaseModel):
+    updated_count: int
 
 
 class DetectionFeedbackListResponse(BaseModel):

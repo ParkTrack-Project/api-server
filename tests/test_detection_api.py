@@ -894,7 +894,7 @@ def test_worker_recovers_interrupted_upload_and_continues_queue(env):
 
 
 def test_migrations_backfill_historical_runs_and_preserve_existing_feedback(env):
-    latest = ("000019_detection_runs", "000020_detection_lists_exports")
+    latest = ("000019_detection_runs", "000020_detection_lists_exports", "000021_feedback_inbox")
     with env.engine.begin() as conn:
         for name in reversed(latest):
             conn.exec_driver_sql((MIGRATIONS / f"{name}.down.sql").read_text(),
@@ -1094,3 +1094,41 @@ def test_unsafe_or_encrypted_urls_are_not_advertised(env, url):
     result = env.req("GET", f"/detections/{run}").json()
     assert result["raw_snapshot_url"] is None and result["has_raw_snapshot"] is False
     assert env.req("GET", "/detections?has_raw_snapshot=true").json()["items"] == []
+
+
+
+def test_feedback_inbox_is_personal_and_deleting_latest_does_not_restore_old_rating(env):
+    run = env.observe()
+    older = env.req("PUT", f"/detections/{run}/my-feedback", json={"rating": "incorrect"}).json()["feedback_id"]
+    latest = env.req("PUT", f"/detections/{run}/my-feedback", json={"rating": "correct"}).json()["feedback_id"]
+    env.execute("UPDATE users SET global_role = 'admin' WHERE user_id = 3")
+    body = {"feedback_ids": [latest], "is_read": True}
+    for user in (2, 5, "api"):
+        assert env.req("PATCH", "/feedback/read-status", user=user, json=body).status_code == 403
+        assert env.req("DELETE", "/feedback", user=user, json={"feedback_ids": [latest]}).status_code == 403
+    assert env.req("GET", "/feedback?is_read=false", user=1).json()["items"][0]["feedback_id"] == latest
+    for _ in range(2):
+        assert env.req("PATCH", "/feedback/read-status", user=1, json=body).json()["updated_count"] == 1
+    row = env.req("GET", "/feedback?is_read=true", user=1).json()["items"][0]
+    assert row["is_read"] is True and row["created_by_name"] == "Analyst"
+    assert env.req("GET", "/feedback?is_read=true", user=3).json()["items"] == []
+    assert env.req("PATCH", "/feedback/read-status", user=1, json={**body, "is_read": False}).status_code == 200
+    assert env.req("GET", "/feedback?is_read=true", user=1).json()["items"] == []
+    assert env.req("DELETE", "/feedback", user=1, json={"feedback_ids": [latest]}).status_code == 200
+    assert env.req("GET", "/feedback", user=1).json()["items"] == []
+    history = env.req("GET", "/feedback?include_history=true", user=1).json()["items"]
+    assert [item["feedback_id"] for item in history] == [older]
+    assert env.req("GET", f"/detections/{run}/my-feedback").status_code == 404
+
+
+def test_parking_viewer_cannot_inherit_camera_permissions_from_another_organization(env):
+    first = env.observe()
+    other = env.observe(zone=3, camera=2, partner=2)
+    env.execute("INSERT INTO partner_memberships (user_id, partner_id, user_role) VALUES (2, 2, 'partner_parking_viewer')")
+    env.execute("UPDATE partner_memberships SET user_role = 'partner_parking_viewer' WHERE user_id = 4")
+    assert env.req("GET", "/detections", user=4).status_code == 403
+    assert env.client.get("/api/v1/cameras", headers=env.headers[4]).status_code == 403
+    assert env.req("GET", f"/detections/{first}").status_code == 200
+    assert env.req("GET", f"/detections/{other}").status_code == 403
+    assert env.req("PUT", f"/detections/{other}/my-feedback", json={"rating": "correct"}).status_code == 403
+    assert env.client.get("/api/v1/cameras/2", headers=env.headers[2]).status_code == 404

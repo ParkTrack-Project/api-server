@@ -4,7 +4,7 @@ from datetime import timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import and_, case
+from sqlalchemy import and_, case, or_
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -25,7 +25,11 @@ def _source_query(db: Session, user: User):
         Camera, and_(DataSource.entity_type == "camera", DataSource.entity_id == Camera.camera_id),
     )
     if user.global_role != GlobalRole.admin:
-        query = query.filter(source_partner_id.in_(active_partner_ids_query(user)))
+        query = query.filter(
+            source_partner_id.in_(active_partner_ids_query(user)),
+            or_(DataSource.entity_type != "camera",
+                source_partner_id.in_(active_partner_ids_query(user, "cameras.view"))),
+        )
     return query
 
 

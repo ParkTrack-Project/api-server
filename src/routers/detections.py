@@ -2,17 +2,18 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import Field
-from sqlalchemy import func, literal, select
+from sqlalchemy import delete, func, literal, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..db_models import Camera, DetectionFeedback as Feedback, DetectionRun as Run, GlobalRole, OccupancyObservation, User
+from ..db_models import Camera, DetectionFeedback as Feedback, DetectionFeedbackRead, DetectionRun as Run, GlobalRole, OccupancyObservation, User
 from ..dependencies import active_partner_ids_query, is_api_token_authenticated, require
 from ..schemas.analytics import (
     CreateDetectionFeedbackRequest, CreateDetectionFeedbackResponse, DetectionFeedback,
     DetectionFeedbackErrorType, DetectionFeedbackListResponse, DetectionFeedbackRating,
     DetectionFeedbackWithRun, DetectionRun, DetectionRunListResponse, DetectionStatus,
-    MyDetectionRating, Page, PutDetectionFeedbackRequest,
+    MyDetectionRating, Page, PutDetectionFeedbackRequest, FeedbackIdsRequest, FeedbackReadStatusRequest, FeedbackMutationResponse,
 )
 from ..services.analytics_pagination import PeriodParams, api_error, paginate, period_filters
 from ..services.detections import (
@@ -67,6 +68,7 @@ class FeedbackFilters(PeriodParams):
     detection_run_id: ResourceId | None = None
     model_version: str | None = None
     include_history: bool = False
+    is_read: bool | None = None
 
 
 def _require_feedback_admin(user: User):
@@ -120,7 +122,7 @@ def list_detections(current_user: AnalyticsUser, db: Db, params: Annotated[Regis
     if params.partner_id is not None:
         filters.append(Camera.partner_id == params.partner_id)
         if current_user.global_role != GlobalRole.admin and not is_api_token_authenticated(current_user):
-            allowed = db.scalar(select(literal(params.partner_id).in_(active_partner_ids_query(current_user))))
+            allowed = db.scalar(select(literal(params.partner_id).in_(active_partner_ids_query(current_user, "analytics.view"))))
             if not allowed:
                 raise api_error(403, "Access to this partner is forbidden")
     if params.zone_id is not None:
@@ -185,7 +187,7 @@ def get_detection_labels(detection_run_id: int, current_user: AnalyticsUser, db:
 
 def _get_my_feedback(db, user, run_id):
     return db.scalars(select(Feedback).where(
-        Feedback.canonical_detection_run_id == run_id, Feedback.created_by_user_id == user.user_id,
+        Feedback.canonical_detection_run_id == run_id, Feedback.created_by_user_id == user.user_id, latest_feedback(),
     ).order_by(*FEEDBACK_ORDER).limit(1)).first()
 
 
@@ -205,7 +207,7 @@ def put_my_feedback(
 ):
     require_person(current_user)
     lock_user(db, current_user)
-    _, run_id, _, _ = get_detection(db, current_user, detection_run_id)
+    _, run_id, _, _ = get_detection(db, current_user, detection_run_id, "analytics.feedback.create")
     previous = _get_my_feedback(db, current_user, run_id)
     values = body.model_dump()
     if previous is not None and all(getattr(previous, key) == value for key, value in values.items()):
@@ -229,7 +231,7 @@ def create_detection_feedback(
 ):
     require_person(current_user)
     lock_user(db, current_user)
-    _, run_id, _, _ = get_detection(db, current_user, detection_run_id)
+    _, run_id, _, _ = get_detection(db, current_user, detection_run_id, "analytics.feedback.create")
     feedback = Feedback(
         detection_run_id=detection_run_id, canonical_detection_run_id=run_id,
         created_by_user_id=current_user.user_id, created_at=func.clock_timestamp(), **body.model_dump(),
@@ -247,7 +249,11 @@ def create_detection_feedback(
 def list_feedback(current_user: FeedbackReader, db: Db, params: Annotated[FeedbackFilters, Query()]):
     _require_feedback_admin(current_user)
     params.normalize_period()
-    filters = period_filters(Feedback.created_at, params)
+    read_status = select(1).where(DetectionFeedbackRead.feedback_id == Feedback.feedback_id,
+        DetectionFeedbackRead.reader_user_id == current_user.user_id).exists()
+    filters = [Feedback.deleted_at.is_(None), *period_filters(Feedback.created_at, params)]
+    if params.is_read is not None:
+        filters.append(read_status if params.is_read else ~read_status)
     for value, column in (
         (params.rating, Feedback.rating), (params.error_type, Feedback.error_type),
         (params.camera_id, Run.camera_id), (params.partner_id, Camera.partner_id),
@@ -263,23 +269,59 @@ def list_feedback(current_user: FeedbackReader, db: Db, params: Annotated[Feedba
     if not params.include_history:
         filters.append(latest_feedback())
 
-    statement = runs_query().add_columns(Feedback, User.email).join(
+    statement = runs_query().add_columns(Feedback, User.email, User.full_name, read_status.label("is_read")).join(
         Feedback, Feedback.canonical_detection_run_id == Run.detection_run_id,
     ).outerjoin(User, User.user_id == Feedback.created_by_user_id).where(*filters)
     rows, cursor = paginate(db, statement, Feedback.created_at, Feedback.feedback_id, params,
                             current_user.user_id, "feedback")
     detections = serialize_runs(db, current_user, [row[:4] for row in rows])
     items = [
-        DetectionFeedbackWithRun(**serialize_feedback(row[4], row[5], canonical=True).model_dump(), detection=detection)
+        DetectionFeedbackWithRun(**{**serialize_feedback(row[4], row[5], canonical=True).model_dump(), "created_by_name": row[6], "is_read": row[7]}, detection=detection)
         for row, detection in zip(rows, detections)
     ]
     return Page[DetectionFeedbackWithRun](items=items, next_cursor=cursor, has_more=cursor is not None)
 
 
+def _feedback_targets(db: Session, user: User, ids: list[int]):
+    _require_feedback_admin(user)
+    requested = set(ids)
+    found = set(db.scalars(select(Feedback.feedback_id).where(
+        Feedback.feedback_id.in_(requested), Feedback.deleted_at.is_(None),
+    ).order_by(Feedback.feedback_id).with_for_update()).all())
+    if found != requested:
+        raise api_error(404, "Detection feedback not found")
+    return requested
+
+
+@router.patch("/feedback/read-status", response_model=FeedbackMutationResponse)
+def set_feedback_read_status(body: FeedbackReadStatusRequest, current_user: FeedbackReader, db: Db):
+    ids = _feedback_targets(db, current_user, body.feedback_ids)
+    if body.is_read:
+        db.execute(insert(DetectionFeedbackRead).values([
+            {"feedback_id": feedback_id, "reader_user_id": current_user.user_id, "read_at": func.now()}
+            for feedback_id in sorted(ids)
+        ]).on_conflict_do_nothing())
+    else:
+        db.execute(delete(DetectionFeedbackRead).where(DetectionFeedbackRead.feedback_id.in_(ids),
+            DetectionFeedbackRead.reader_user_id == current_user.user_id))
+    db.commit()
+    return FeedbackMutationResponse(updated_count=len(ids))
+
+
+@router.delete("/feedback", response_model=FeedbackMutationResponse)
+def remove_feedback(body: FeedbackIdsRequest, current_user: FeedbackReader, db: Db):
+    ids = _feedback_targets(db, current_user, body.feedback_ids)
+    # Keep a tombstone so deleting a current version never resurrects its predecessor.
+    db.execute(update(Feedback).where(Feedback.feedback_id.in_(ids)).values(deleted_at=func.now()))
+    db.execute(delete(DetectionFeedbackRead).where(DetectionFeedbackRead.feedback_id.in_(ids)))
+    db.commit()
+    return FeedbackMutationResponse(updated_count=len(ids))
+
+
 def _legacy_feedback_query(db, user, detection_id):
     _require_feedback_admin(user)
     _, run_id, _, _ = get_detection(db, user, detection_id)
-    criteria = Feedback.canonical_detection_run_id == run_id
+    criteria = (Feedback.canonical_detection_run_id == run_id) & Feedback.deleted_at.is_(None)
     if detection_id != run_id:
         criteria &= Feedback.detection_run_id == detection_id
     return select(Feedback, User.email).outerjoin(User, User.user_id == Feedback.created_by_user_id).where(criteria)

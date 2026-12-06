@@ -339,6 +339,13 @@ class DetectionRun(Base):
     observed_at = Column(DateTime(timezone=True), nullable=False)
 
 
+class DetectionFeedbackRead(Base):
+    __tablename__ = "detection_feedback_reads"
+    feedback_id = Column(Integer, ForeignKey("detection_feedback.feedback_id", ondelete="CASCADE"), primary_key=True)
+    reader_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True)
+    read_at = Column(DateTime(timezone=True), default=_now, nullable=False)
+
+
 class DetectionFeedback(Base):
     __tablename__ = "detection_feedback"
 
@@ -353,6 +360,8 @@ class DetectionFeedback(Base):
     comment                 = Column(Text, nullable=True)
     created_at              = Column(DateTime(timezone=True), default=_now)
     updated_at              = Column(DateTime(timezone=True), nullable=True)
+
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
 
     detection_run = relationship("DetectionRun", foreign_keys=[canonical_detection_run_id])
     created_by    = relationship("User", foreign_keys=[created_by_user_id])

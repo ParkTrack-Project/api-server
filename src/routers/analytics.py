@@ -17,7 +17,7 @@ from ..db_models import (
     ParkingZone,
     User,
 )
-from ..dependencies import is_api_token_authenticated, require
+from ..dependencies import active_partner_ids, is_api_token_authenticated, require
 from ..schemas.analytics import (
     AnalyticsSummary,
     ConfidencePoint,
@@ -76,11 +76,7 @@ def _is_admin(user: User) -> bool:
 
 
 def _active_partner_ids(user: User) -> set[int]:
-    return {
-        membership.partner_id
-        for membership in user.memberships
-        if getattr(membership.partner, "is_active", True)
-    }
+    return active_partner_ids(user, "analytics.view")
 
 
 def _ensure_admin(user: User, message: str = "Endpoint is available only to administrators") -> None:

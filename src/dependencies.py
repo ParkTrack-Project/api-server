@@ -186,6 +186,7 @@ PARTNER_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "analytics.view",
         "analytics.feedback.create",
     }),
+    "partner_parking_viewer": frozenset({"zones.view"}),
     "partner_viewer": frozenset({
         "sources.view",
         "cameras.view",
@@ -249,10 +250,27 @@ def get_membership_permissions(membership: PartnerMembership) -> set[str]:
     return set(PARTNER_ROLE_PERMISSIONS.get(membership.user_role, frozenset()))
 
 
-def active_partner_ids_query(user: User):
-    return select(PartnerMembership.partner_id).join(Partner).where(
+def _has_independent_permission(user: User, permission: str) -> bool:
+    return permission in BASE_USER_PERMISSIONS or any(p.permission == permission for p in user.permissions)
+
+
+def active_partner_ids(user: User, permission: str) -> set[int]:
+    independent = _has_independent_permission(user, permission)
+    return {
+        membership.partner_id for membership in user.memberships
+        if getattr(membership.partner, "is_active", True)
+        and (independent or permission in get_membership_permissions(membership))
+    }
+
+
+def active_partner_ids_query(user: User, permission: str | None = None):
+    query = select(PartnerMembership.partner_id).join(Partner).where(
         PartnerMembership.user_id == user.user_id, Partner.is_active.is_(True),
     )
+    if permission is not None and not _has_independent_permission(user, permission):
+        roles = [role for role, permissions in PARTNER_ROLE_PERMISSIONS.items() if permission in permissions]
+        query = query.where(PartnerMembership.user_role.in_(roles))
+    return query
 
 
 def get_effective_permissions(user: User) -> set[str]:

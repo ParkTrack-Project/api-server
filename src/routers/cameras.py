@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..db_models import Camera, DataSource, GlobalRole, OccupancyObservation, Partner, User
-from ..dependencies import require
+from ..dependencies import active_partner_ids, require
 from ..services.snapshot_storage import (
     SnapshotInvalidError,
     SnapshotNotConfiguredError,
@@ -104,12 +104,8 @@ def _get_camera_or_404(db: Session, camera_id: int) -> Camera:
     return camera
 
 
-def _active_partner_ids(user: User) -> set[int]:
-    return {
-        membership.partner_id
-        for membership in user.memberships
-        if getattr(membership.partner, "is_active", True)
-    }
+def _active_partner_ids(user: User, permission: str = "cameras.view") -> set[int]:
+    return active_partner_ids(user, permission)
 
 
 def _has_global_camera_access(user: User) -> bool:
@@ -127,11 +123,11 @@ def _scope_camera_query(query, user: User):
     return query.filter(Camera.partner_id.in_(partner_ids))
 
 
-def _ensure_camera_visible(camera: Camera, user: User):
+def _ensure_camera_visible(camera: Camera, user: User, permission: str = "cameras.view"):
     if _has_global_camera_access(user):
         return
 
-    if camera.partner_id not in _active_partner_ids(user):
+    if camera.partner_id not in _active_partner_ids(user, permission):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"error_description": "Camera not found"},
@@ -144,7 +140,7 @@ def _normalize_partner_id_for_camera(
     if _has_global_camera_access(user):
         return body.partner_id
 
-    partner_ids = _active_partner_ids(user)
+    partner_ids = _active_partner_ids(user, "cameras.create")
 
     if body.partner_id is None:
         if len(partner_ids) == 1:
@@ -335,12 +331,12 @@ def update_camera(
     db: Annotated[Session, Depends(get_db)],
 ):
     camera = _get_camera_or_404(db, camera_id)
-    _ensure_camera_visible(camera, current_user)
+    _ensure_camera_visible(camera, current_user, "cameras.update")
 
     update_data = body.model_dump(exclude_none=True)
 
     if "partner_id" in update_data and not _has_global_camera_access(current_user):
-        if update_data["partner_id"] not in _active_partner_ids(current_user):
+        if update_data["partner_id"] not in _active_partner_ids(current_user, "cameras.update"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail={"error_description": "Cannot manage cameras for this partner"},
@@ -366,7 +362,7 @@ def delete_camera(
     db: Annotated[Session, Depends(get_db)],
 ):
     camera = _get_camera_or_404(db, camera_id)
-    _ensure_camera_visible(camera, current_user)
+    _ensure_camera_visible(camera, current_user, "cameras.delete")
 
     db.delete(camera)
     db.commit()

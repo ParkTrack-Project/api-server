@@ -1,9 +1,25 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, status
+from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from .routers import auth, users, partners, cameras, zones, admin, analytics, sources, occupancy, forecasts, routing, weather
 from .database import engine
-from .db_models import Base
+from .services.detection_exports import start_export_worker
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if engine.dialect.name != "postgresql":
+        yield
+        return
+    stop, worker = start_export_worker(engine)
+    try:
+        yield
+    finally:
+        stop.set()
+        await run_in_threadpool(worker.join, 5)
 
 # ---------------------------------------------------------------------------
 # Приложение
@@ -13,6 +29,7 @@ app = FastAPI(
     title="ParkTrack API",
     version="1.0.0",
     description="Smart Parking API — MVP",
+    lifespan=lifespan,
 )
 
 # ---------------------------------------------------------------------------
@@ -29,6 +46,7 @@ app.add_middleware(
         "https://parktrack.app",
         "https://dev.parktrack.app",
         "https://admin.dev.parktrack.app",
+        "https://m.parktrack.app",
         "http://localhost:5173",
         "http://127.0.0.1:5173"
     ],

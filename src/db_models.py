@@ -312,6 +312,7 @@ class OccupancyObservation(Base):
     ingested_at        = Column(DateTime(timezone=True), default=_now)
     metadata_json      = Column("metadata", JSONB, nullable=True)
     created_by_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
+    canonical_detection_run_id = Column(Integer, ForeignKey("detection_runs.detection_run_id"))
 
     zone       = relationship("ParkingZone", foreign_keys=[zone_id])
     camera     = relationship("Camera",      foreign_keys=[camera_id])
@@ -330,15 +331,27 @@ class OccupancyObservation(Base):
 # Detection Feedback
 # ---------------------------------------------------------------------------
 
+class DetectionRun(Base):
+    __tablename__ = "detection_runs"
+
+    detection_run_id = Column(Integer, primary_key=True, autoincrement=False)
+    camera_id = Column(Integer, ForeignKey("cameras.camera_id", ondelete="SET NULL"))
+    observed_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class DetectionFeedbackRead(Base):
+    __tablename__ = "detection_feedback_reads"
+    feedback_id = Column(Integer, ForeignKey("detection_feedback.feedback_id", ondelete="CASCADE"), primary_key=True)
+    reader_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), primary_key=True)
+    read_at = Column(DateTime(timezone=True), default=_now, nullable=False)
+
+
 class DetectionFeedback(Base):
     __tablename__ = "detection_feedback"
 
     feedback_id             = Column(Integer, primary_key=True, autoincrement=True)
-    detection_run_id        = Column(
-        Integer,
-        ForeignKey("occupancy_observations.observation_id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    detection_run_id        = Column(Integer, nullable=False)
+    canonical_detection_run_id = Column(Integer, ForeignKey("detection_runs.detection_run_id"), nullable=False)
     created_by_user_id      = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"), nullable=True)
     rating                  = Column(String(32), nullable=False)
     expected_occupied_count = Column(Integer, nullable=True)
@@ -348,7 +361,9 @@ class DetectionFeedback(Base):
     created_at              = Column(DateTime(timezone=True), default=_now)
     updated_at              = Column(DateTime(timezone=True), nullable=True)
 
-    detection_run = relationship("OccupancyObservation", foreign_keys=[detection_run_id])
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+
+    detection_run = relationship("DetectionRun", foreign_keys=[canonical_detection_run_id])
     created_by    = relationship("User", foreign_keys=[created_by_user_id])
 
     __table_args__ = (
@@ -382,6 +397,55 @@ class DetectionFeedback(Base):
 
     def __repr__(self) -> str:
         return f"<DetectionFeedback id={self.feedback_id} run_id={self.detection_run_id}>"
+
+
+class DetectionList(Base):
+    __tablename__ = "detection_lists"
+
+    list_id = Column(Integer, primary_key=True)
+    owner_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False)
+    name = Column(String(100), nullable=False)
+    description = Column(String(2000))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class DetectionListItem(Base):
+    __tablename__ = "detection_list_items"
+
+    list_id = Column(Integer, ForeignKey("detection_lists.list_id", ondelete="CASCADE"), primary_key=True)
+    detection_run_id = Column(Integer, ForeignKey("detection_runs.detection_run_id"), primary_key=True)
+    added_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class DetectionExport(Base):
+    __tablename__ = "detection_exports"
+
+    export_id = Column(Integer, primary_key=True)
+    list_id = Column(Integer, nullable=False)
+    created_by_user_id = Column(Integer, ForeignKey("users.user_id", ondelete="SET NULL"))
+    status = Column(String(16), nullable=False)
+    parameters = Column(JSONB, nullable=False)
+    list_name = Column(String(100), nullable=False)
+    total_detections = Column(Integer, nullable=False)
+    processed_detections = Column(Integer, nullable=False, server_default="0")
+    skipped_detections = Column(Integer, nullable=False, server_default="0")
+    storage_key = Column(Text)
+    size_bytes = Column(BigInteger)
+    error_code = Column(String(64))
+    error_message = Column(Text)
+    failed_detection_run_id = Column(Integer)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    finished_at = Column(DateTime(timezone=True))
+    expires_at = Column(DateTime(timezone=True))
+    cleanup_after = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class DetectionExportItem(Base):
+    __tablename__ = "detection_export_items"
+
+    export_id = Column(Integer, ForeignKey("detection_exports.export_id", ondelete="CASCADE"), primary_key=True)
+    detection_run_id = Column(Integer, ForeignKey("detection_runs.detection_run_id"), primary_key=True)
 
 
 # ---------------------------------------------------------------------------

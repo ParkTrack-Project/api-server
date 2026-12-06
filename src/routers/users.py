@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..db_models import GlobalRole, Partner, PartnerMembership, User
-from ..dependencies import CurrentUser, get_effective_permissions, hash_password, require, verify_password
+from ..dependencies import CurrentUser, get_effective_permissions, get_membership_permissions, hash_password, require, verify_password
 from ..schemas.users import (
     AdminUpdateUserRequest,
     UpdatePasswordRequest,
@@ -26,7 +26,7 @@ def _active_partner_ids(user: User) -> set[int]:
     return {
         membership.partner_id
         for membership in user.memberships
-        if getattr(membership.partner, "is_active", True)
+        if getattr(membership.partner, "is_active", True) and "partner_members.view" in get_membership_permissions(membership)
     }
 
 
@@ -166,7 +166,7 @@ def update_me(
         current_user.email = body.email
     if body.full_name is not None:
         current_user.full_name = body.full_name
-    if body.phone is not None:
+    if "phone" in body.model_fields_set:
         current_user.phone = body.phone
 
     db.commit()
@@ -184,7 +184,7 @@ def change_password(
     current_user: Annotated[User, require("users.password.update")],
     db: Annotated[Session, Depends(get_db)],
 ):
-    if not verify_password(body.current_password, current_user.hashed_password):
+    if not verify_password(body.old_password, current_user.hashed_password):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED,
                             detail={"error_description": "Old password is incorrect"})
     current_user.hashed_password = hash_password(body.new_password)
@@ -235,9 +235,11 @@ def admin_update_user(
         user.email = body.email
     if body.full_name is not None:
         user.full_name = body.full_name
-    if body.phone is not None:
+    if "phone" in body.model_fields_set:
         user.phone = body.phone
     if body.global_role is not None:
+        if current_user.global_role != GlobalRole.admin and body.global_role != user.global_role.value:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail={"error_description": "Only global administrators can change global roles"})
         try:
             user.global_role = GlobalRole(body.global_role)
         except ValueError:
@@ -283,6 +285,8 @@ def admin_create_user(
     except ValueError:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail={"error_description": f"Unknown role: {body.global_role}"})
+    if role == GlobalRole.admin and current_user.global_role != GlobalRole.admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail={"error_description": "Only global administrators can assign the administrator role"})
     user = User(
         email=body.email,
         hashed_password=hash_password(body.password),

@@ -16,10 +16,11 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from passlib.context import CryptContext
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .database import get_db
-from .db_models import GlobalRole, PartnerMembership, User, UserPermission
+from .db_models import GlobalRole, Partner, PartnerMembership, User, UserPermission
 
 # ---------------------------------------------------------------------------
 # Конфигурация JWT
@@ -185,6 +186,7 @@ PARTNER_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
         "analytics.view",
         "analytics.feedback.create",
     }),
+    "partner_parking_viewer": frozenset({"zones.view"}),
     "partner_viewer": frozenset({
         "sources.view",
         "cameras.view",
@@ -246,6 +248,29 @@ def _get_api_token_user(db: Session) -> User:
 
 def get_membership_permissions(membership: PartnerMembership) -> set[str]:
     return set(PARTNER_ROLE_PERMISSIONS.get(membership.user_role, frozenset()))
+
+
+def _has_independent_permission(user: User, permission: str) -> bool:
+    return permission in BASE_USER_PERMISSIONS or any(p.permission == permission for p in user.permissions)
+
+
+def active_partner_ids(user: User, permission: str) -> set[int]:
+    independent = _has_independent_permission(user, permission)
+    return {
+        membership.partner_id for membership in user.memberships
+        if getattr(membership.partner, "is_active", True)
+        and (independent or permission in get_membership_permissions(membership))
+    }
+
+
+def active_partner_ids_query(user: User, permission: str | None = None):
+    query = select(PartnerMembership.partner_id).join(Partner).where(
+        PartnerMembership.user_id == user.user_id, Partner.is_active.is_(True),
+    )
+    if permission is not None and not _has_independent_permission(user, permission):
+        roles = [role for role, permissions in PARTNER_ROLE_PERMISSIONS.items() if permission in permissions]
+        query = query.where(PartnerMembership.user_role.in_(roles))
+    return query
 
 
 def get_effective_permissions(user: User) -> set[str]:

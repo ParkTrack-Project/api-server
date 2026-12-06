@@ -8,11 +8,13 @@ import json
 import os
 import struct
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import lru_cache
 from typing import Any, Mapping
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError, PartialCredentialsError
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -44,6 +46,10 @@ class SnapshotUnavailableError(SnapshotStorageError):
 
 
 class SnapshotInvalidError(SnapshotStorageError):
+    pass
+
+
+class SnapshotAccessDeniedError(SnapshotInvalidError):
     pass
 
 
@@ -182,6 +188,36 @@ def snapshot_reference_from_metadata(
     )
 
 
+def _captured_at_utc(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        captured_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if captured_at.tzinfo is not None:
+            return captured_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def public_observation_metadata(metadata: Any) -> Any:
+    # The occupancy feed is public. Keep timing metadata while routing file
+    # downloads through the permission checks on the analytics endpoints.
+    if not isinstance(metadata, dict) or "snapshots" not in metadata:
+        return metadata
+    snapshots = metadata["snapshots"]
+    safe_snapshots = {}
+    if isinstance(snapshots, dict):
+        for variant in SUPPORTED_VARIANTS:
+            artifact = snapshots.get(variant)
+            if isinstance(artifact, dict):
+                safe_snapshots[variant] = {"variant": variant}
+                captured_at = _captured_at_utc(artifact.get("captured_at"))
+                if captured_at is not None:
+                    safe_snapshots[variant]["captured_at"] = captured_at
+    return {**metadata, "snapshots": safe_snapshots}
+
+
 class S3SnapshotReader:
     def __init__(
         self,
@@ -194,6 +230,7 @@ class S3SnapshotReader:
             "s3",
             endpoint_url=settings.endpoint_url,
             region_name=settings.region_name,
+            config=Config(connect_timeout=5, read_timeout=30, retries={"total_max_attempts": 3, "mode": "standard"}),
         )
 
     def read(
@@ -261,13 +298,10 @@ class S3SnapshotReader:
                 Key=reference.object_key,
             )
             content_length = response.get("ContentLength")
-            if (
-                isinstance(content_length, int)
-                and content_length > self.settings.max_object_size_bytes
-            ):
-                raise SnapshotInvalidError("Encrypted snapshot is too large")
             body = response["Body"]
             try:
+                if isinstance(content_length, int) and content_length > self.settings.max_object_size_bytes:
+                    raise SnapshotInvalidError("Encrypted snapshot is too large")
                 container = body.read(self.settings.max_object_size_bytes + 1)
             finally:
                 close = getattr(body, "close", None)
@@ -277,7 +311,13 @@ class S3SnapshotReader:
             error_code = str(exception.response.get("Error", {}).get("Code", ""))
             if error_code in {"404", "NoSuchKey", "NotFound"}:
                 raise SnapshotNotFoundError("Snapshot object not found") from exception
+            if exception.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in {401, 403} or error_code in {
+                "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "Forbidden", "403",
+            }:
+                raise SnapshotAccessDeniedError("Access to snapshot storage is forbidden") from exception
             raise SnapshotUnavailableError("S3 snapshot storage is unavailable") from exception
+        except (NoCredentialsError, PartialCredentialsError) as exception:
+            raise SnapshotAccessDeniedError("Snapshot storage credentials are unavailable") from exception
         except (BotoCoreError, KeyError, OSError) as exception:
             raise SnapshotUnavailableError("S3 snapshot storage is unavailable") from exception
 
@@ -338,10 +378,10 @@ class S3SnapshotReader:
         if header.get("variant") != expected_variant:
             raise SnapshotInvalidError("Snapshot variant does not match the request")
 
-        captured_at = header.get("captured_at")
+        captured_at = _captured_at_utc(header.get("captured_at"))
         content_type = header.get("content_type")
-        if not isinstance(captured_at, str) or not captured_at:
-            raise SnapshotInvalidError("Snapshot capture time is missing")
+        if captured_at is None:
+            raise SnapshotInvalidError("Snapshot capture time is invalid")
         if not isinstance(content_type, str):
             raise SnapshotInvalidError("Snapshot content type is missing")
 
@@ -349,7 +389,7 @@ class S3SnapshotReader:
             if content_type != "image/jpeg":
                 raise SnapshotInvalidError("Snapshot image content type is invalid")
         else:
-            if not content_type.startswith("text/plain"):
+            if content_type.lower() not in {"text/plain", "text/plain; charset=utf-8"}:
                 raise SnapshotInvalidError("Snapshot labels content type is invalid")
             if header.get("annotation_format") != "yolo-v12-detection":
                 raise SnapshotInvalidError("Snapshot labels format is invalid")
@@ -360,10 +400,11 @@ class S3SnapshotReader:
 @lru_cache(maxsize=1)
 def get_snapshot_reader() -> S3SnapshotReader:
     try:
-        settings = SnapshotStorageSettings.from_environment()
+        return S3SnapshotReader(SnapshotStorageSettings.from_environment())
     except ValueError as exception:
         raise SnapshotNotConfiguredError(str(exception)) from exception
-    return S3SnapshotReader(settings)
+    except BotoCoreError as exception:
+        raise SnapshotUnavailableError("S3 snapshot storage is unavailable") from exception
 
 
 def read_snapshot_from_metadata(

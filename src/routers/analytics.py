@@ -1,5 +1,4 @@
 from __future__ import annotations
-from urllib.parse import urlencode
 
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -12,24 +11,17 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..db_models import (
     Camera,
-    DetectionFeedback as DBDetectionFeedback,
     Forecast,
     GlobalRole,
     OccupancyObservation,
     ParkingZone,
     User,
 )
-from ..dependencies import is_api_token_authenticated, require
+from ..dependencies import active_partner_ids, is_api_token_authenticated, require
 from ..schemas.analytics import (
     AnalyticsSummary,
     ConfidencePoint,
     ConfidenceResponse,
-    CreateDetectionFeedbackRequest,
-    CreateDetectionFeedbackResponse,
-    DetectionFeedback,
-    DetectionFeedbackListResponse,
-    DetectionRun,
-    DetectionRunListResponse,
     DetectorHealthResponse,
     DetectorHealthRow,
     ForecastQualityMetrics,
@@ -44,6 +36,10 @@ from ..schemas.analytics import (
     UpdateFrequencyResponse,
     UpdateFrequencyZone,
 )
+
+from ..schemas.analytics import to_utc as _to_utc
+from ..services.detections import detection_status as _detection_status
+from . import detection_exports, detection_lists, detections
 
 router = APIRouter(prefix="/admin/analytics", tags=["Admin Analytics"])
 
@@ -61,7 +57,6 @@ LOW_CONFIDENCE_THRESHOLD = 0.40
 ONLINE_MAX_AGE_SEC = 5 * 60
 STALE_MAX_AGE_SEC = 30 * 60
 
-DETECTION_STATUSES = {"success", "failed", "partial"}
 DETECTOR_HEALTH_STATUSES = {
     "online",
     "stale",
@@ -81,11 +76,7 @@ def _is_admin(user: User) -> bool:
 
 
 def _active_partner_ids(user: User) -> set[int]:
-    return {
-        membership.partner_id
-        for membership in user.memberships
-        if getattr(membership.partner, "is_active", True)
-    }
+    return active_partner_ids(user, "analytics.view")
 
 
 def _ensure_admin(user: User, message: str = "Endpoint is available only to administrators") -> None:
@@ -489,83 +480,9 @@ def _as_int(value: Any) -> int | None:
     return None if value is None else int(value)
 
 
-def _get_detection_or_404(db: Session, detection_run_id: int) -> OccupancyObservation:
-    detection = db.query(OccupancyObservation).filter(
-        OccupancyObservation.observation_id == detection_run_id
-    ).one_or_none()
-    if detection is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            detail={"error_description": "Detection run not found"},
-        )
-    return detection
-
-
-def _ensure_detection_visible(db: Session, detection: OccupancyObservation, user: User) -> None:
-    if _is_admin(user):
-        return
-
-    partner_ids = _active_partner_ids(user)
-    if detection.partner_id in partner_ids:
-        return
-
-    if detection.zone_id is not None:
-        zone = db.query(ParkingZone).filter(
-            ParkingZone.parking_zone_id == detection.zone_id
-        ).one_or_none()
-        if zone is not None and zone.partner_id in partner_ids:
-            return
-
-    if detection.camera_id is not None:
-        camera = db.query(Camera).filter(Camera.camera_id == detection.camera_id).one_or_none()
-        if camera is not None and camera.partner_id in partner_ids:
-            return
-
-    raise HTTPException(
-        status.HTTP_403_FORBIDDEN,
-        detail={"error_description": "Access to this detection run is forbidden"},
-    )
-
-
-def _available_artifact_url(
-    metadata: dict[str, Any],
-    variant: str,
-) -> str | None:
-    snapshots = metadata.get("snapshots")
-    if not isinstance(snapshots, dict):
-        return None
-
-    artifact = snapshots.get(variant)
-    if not isinstance(artifact, dict):
-        return None
-
-    url = artifact.get("url")
-    if not isinstance(url, str) or not url.strip():
-        return None
-
-    return url
-
-
 # ---------------------------------------------------------------------------
 # Time and aggregation helpers
 # ---------------------------------------------------------------------------
-
-def _to_utc(value: datetime) -> datetime:
-    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
-
-
-def _parse_metadata_datetime(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return _to_utc(value)
-    if not isinstance(value, str):
-        return None
-    try:
-        return _to_utc(datetime.fromisoformat(value.replace("Z", "+00:00")))
-    except ValueError:
-        return None
-
 
 def _validate_period(from_: datetime, to: datetime) -> tuple[datetime, datetime]:
     from_ = _to_utc(from_)
@@ -643,29 +560,6 @@ def _metadata(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _metadata_value(metadata: dict[str, Any], *keys: str) -> Any:
-    for key in keys:
-        value = metadata.get(key)
-        if value is not None:
-            return value
-    return None
-
-
-def _to_int_or_none(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
-        return None
-
-
-def _to_str_or_none(value: Any) -> str | None:
-    if value is None:
-        return None
-    return str(value)
-
-
 def _observation_sort_key(obs: OccupancyObservation) -> tuple[datetime, datetime, int]:
     return (
         _to_utc(obs.observed_at),
@@ -722,15 +616,6 @@ def _camera_title_map(db: Session, camera_ids: set[int]) -> dict[int, str]:
     return {camera_id: title for camera_id, title in rows}
 
 
-def _feedback_run_ids(db: Session, detection_run_ids: list[int]) -> set[int]:
-    if not detection_run_ids:
-        return set()
-    rows = db.query(DBDetectionFeedback.detection_run_id).filter(
-        DBDetectionFeedback.detection_run_id.in_(detection_run_ids)
-    ).distinct().all()
-    return {row[0] for row in rows}
-
-
 def _latest_forecasts(forecasts: list[Forecast]) -> list[Forecast]:
     latest: dict[tuple[int, datetime], Forecast] = {}
     for forecast in forecasts:
@@ -753,93 +638,6 @@ def _latest_forecasts(forecasts: list[Forecast]) -> list[Forecast]:
 # ---------------------------------------------------------------------------
 # Serialization helpers
 # ---------------------------------------------------------------------------
-
-def _detection_status(metadata: dict[str, Any]) -> str:
-    raw_status = _metadata_value(metadata, "status", "detection_status")
-    if isinstance(raw_status, str) and raw_status in DETECTION_STATUSES:
-        return raw_status
-
-    if _metadata_value(metadata, "error_code", "error_message", "error") is not None:
-        return "failed"
-
-    return "success"
-
-
-def _serialize_detection_run(
-    db: Session,
-    observation: OccupancyObservation,
-    feedback_ids: set[int],
-    zone_camera_ids: dict[int, int] | None = None,
-) -> DetectionRun:
-    zone_camera_ids = zone_camera_ids or {}
-    metadata = _metadata(observation.metadata_json)
-    camera_id = observation.camera_id or zone_camera_ids.get(observation.zone_id)
-
-    if camera_id is None and observation.zone_id is not None:
-        zone = db.query(ParkingZone).filter(
-            ParkingZone.parking_zone_id == observation.zone_id
-        ).one_or_none()
-        camera_id = zone.camera_id if zone else None
-
-    if camera_id is None:
-        raise HTTPException(
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_description": "Detection run has no camera_id"},
-        )
-
-    started_at = (
-        _parse_metadata_datetime(_metadata_value(metadata, "started_at", "detection_started_at"))
-        or _to_utc(observation.observed_at)
-    )
-    finished_at = (
-        _parse_metadata_datetime(_metadata_value(metadata, "finished_at", "detection_finished_at"))
-        or (_to_utc(observation.ingested_at) if observation.ingested_at else None)
-    )
-
-    return DetectionRun(
-        detection_run_id=observation.observation_id,
-        camera_id=camera_id,
-        zone_id=observation.zone_id,
-        started_at=started_at,
-        finished_at=finished_at,
-        status=_detection_status(metadata),
-        processing_time_ms=_to_int_or_none(
-            _metadata_value(metadata, "processing_time_ms", "processing_ms", "duration_ms")
-        ),
-        model_version=_to_str_or_none(
-            _metadata_value(metadata, "model_version", "detector_model_version")
-        ),
-        detected_cars_count=_to_int_or_none(
-            _metadata_value(metadata, "detected_cars_count", "cars_count", "detections_count")
-        ),
-        occupied_count=observation.occupied,
-        free_count=_free_count(observation.capacity, observation.occupied),
-        capacity=observation.capacity,
-        confidence_avg=observation.confidence,
-        error_code=_to_str_or_none(_metadata_value(metadata, "error_code")),
-        error_message=_to_str_or_none(_metadata_value(metadata, "error_message", "error")),
-        has_feedback=observation.observation_id in feedback_ids,
-        raw_snapshot_url=_available_artifact_url(metadata, "raw"),
-        annotated_snapshot_url=_available_artifact_url(metadata, "annotated"),
-        yolo_labels_url=_available_artifact_url(metadata, "labels"),
-    )
-
-
-def _serialize_feedback(feedback: DBDetectionFeedback, email: str | None = None) -> DetectionFeedback:
-    return DetectionFeedback(
-        feedback_id=feedback.feedback_id,
-        detection_run_id=feedback.detection_run_id,
-        created_by_user_id=feedback.created_by_user_id,
-        created_by_email=email,
-        rating=feedback.rating,
-        expected_occupied_count=feedback.expected_occupied_count,
-        expected_free_count=feedback.expected_free_count,
-        error_type=feedback.error_type,
-        comment=feedback.comment,
-        created_at=feedback.created_at,
-        updated_at=feedback.updated_at,
-    )
-
 
 def _detector_status(
     last_update_at: datetime | None,
@@ -1445,203 +1243,6 @@ def get_detector_health(
 
 
 # ---------------------------------------------------------------------------
-# GET /admin/analytics/cameras/{camera_id}/detections
-# ---------------------------------------------------------------------------
-
-@router.get(
-    "/cameras/{camera_id}/detections",
-    response_model=DetectionRunListResponse,
-)
-def list_camera_detections(
-    camera_id: int,
-    current_user: Annotated[User, require("analytics.view")],
-    db: Annotated[Session, Depends(get_db)],
-    from_: datetime | None = Query(None, alias="from"),
-    to: datetime | None = None,
-    limit: int = Query(20, ge=1, le=100),
-    status_: str | None = Query(None, alias="status"),
-):
-    camera = _get_camera_or_404(db, camera_id)
-    _ensure_camera_visible(camera, current_user)
-
-    if status_ is not None and status_ not in DETECTION_STATUSES:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"error_description": "status must be one of: success, failed, partial"},
-        )
-
-    if from_ is not None and to is not None:
-        from_, to = _validate_period(from_, to)
-    elif from_ is not None:
-        from_ = _to_utc(from_)
-    elif to is not None:
-        to = _to_utc(to)
-
-    query = db.query(OccupancyObservation).filter(OccupancyObservation.camera_id == camera_id)
-    if from_ is not None:
-        query = query.filter(OccupancyObservation.observed_at >= from_)
-    if to is not None:
-        query = query.filter(OccupancyObservation.observed_at <= to)
-
-    observations = query.order_by(
-        OccupancyObservation.observed_at.desc(),
-        OccupancyObservation.observation_id.desc(),
-    ).limit(limit * 3 if status_ else limit).all()
-
-    if status_ is not None:
-        observations = [
-            obs for obs in observations
-            if _detection_status(_metadata(obs.metadata_json)) == status_
-        ][:limit]
-
-    feedback_ids = _feedback_run_ids(db, [obs.observation_id for obs in observations])
-    zone_camera_ids = _zone_camera_map(db, {obs.zone_id for obs in observations})
-
-    return DetectionRunListResponse(
-        items=[
-            _serialize_detection_run(
-                db,
-                obs,
-                feedback_ids,
-                zone_camera_ids,
-            )
-            for obs in observations
-        ]
-    )
-
-
-# ---------------------------------------------------------------------------
-# GET /admin/analytics/detections/{detection_run_id}
-# ---------------------------------------------------------------------------
-
-@router.get("/detections/{detection_run_id}", response_model=DetectionRun)
-def get_detection_run(
-    detection_run_id: int,
-    current_user: Annotated[User, require("analytics.view")],
-    db: Annotated[Session, Depends(get_db)],
-):
-    detection = _get_detection_or_404(db, detection_run_id)
-    _ensure_detection_visible(db, detection, current_user)
-
-    feedback_ids = _feedback_run_ids(
-        db,
-        [detection.observation_id],
-    )
-    zone_camera_ids = _zone_camera_map(
-        db,
-        {detection.zone_id},
-    )
-
-    return _serialize_detection_run(
-        db,
-        detection,
-        feedback_ids,
-        zone_camera_ids,
-    )
-
-
-# ---------------------------------------------------------------------------
-# POST /admin/analytics/detections/{detection_run_id}/feedback
-# ---------------------------------------------------------------------------
-
-@router.post(
-    "/detections/{detection_run_id}/feedback",
-    response_model=CreateDetectionFeedbackResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def create_detection_feedback(
-    detection_run_id: int,
-    body: CreateDetectionFeedbackRequest,
-    current_user: Annotated[User, require("analytics.feedback.create")],
-    db: Annotated[Session, Depends(get_db)],
-):
-    detection = _get_detection_or_404(db, detection_run_id)
-    _ensure_detection_visible(db, detection, current_user)
-
-    feedback = DBDetectionFeedback(
-        detection_run_id=detection_run_id,
-        created_by_user_id=current_user.user_id,
-        rating=body.rating,
-        expected_occupied_count=body.expected_occupied_count,
-        expected_free_count=body.expected_free_count,
-        error_type=body.error_type,
-        comment=body.comment,
-    )
-    db.add(feedback)
-    db.commit()
-    db.refresh(feedback)
-
-    return CreateDetectionFeedbackResponse(
-        feedback_id=feedback.feedback_id,
-        detection_run_id=feedback.detection_run_id,
-        created_at=feedback.created_at,
-    )
-
-
-# ---------------------------------------------------------------------------
-# GET /admin/analytics/detections/{detection_run_id}/feedback
-# ---------------------------------------------------------------------------
-
-@router.get(
-    "/detections/{detection_run_id}/feedback",
-    response_model=DetectionFeedbackListResponse,
-)
-def list_detection_feedback(
-    detection_run_id: int,
-    current_user: Annotated[User, require("analytics.feedback.view")],
-    db: Annotated[Session, Depends(get_db)],
-):
-    _ensure_admin(current_user, "Detection feedback is available only to administrators")
-    _get_detection_or_404(db, detection_run_id)
-
-    rows = (
-        db.query(DBDetectionFeedback, User.email)
-        .outerjoin(User, DBDetectionFeedback.created_by_user_id == User.user_id)
-        .filter(DBDetectionFeedback.detection_run_id == detection_run_id)
-        .order_by(DBDetectionFeedback.created_at.desc(), DBDetectionFeedback.feedback_id.desc())
-        .all()
-    )
-
-    return DetectionFeedbackListResponse(
-        items=[_serialize_feedback(feedback, email) for feedback, email in rows]
-    )
-
-
-# ---------------------------------------------------------------------------
-# GET /admin/analytics/detections/{detection_run_id}/feedback/{feedback_id}
-# ---------------------------------------------------------------------------
-
-@router.get(
-    "/detections/{detection_run_id}/feedback/{feedback_id}",
-    response_model=DetectionFeedback,
-)
-def get_detection_feedback(
-    detection_run_id: int,
-    feedback_id: int,
-    current_user: Annotated[User, require("analytics.feedback.view")],
-    db: Annotated[Session, Depends(get_db)],
-):
-    _ensure_admin(current_user, "Detection feedback is available only to administrators")
-    _get_detection_or_404(db, detection_run_id)
-
-    row = (
-        db.query(DBDetectionFeedback, User.email)
-        .outerjoin(User, DBDetectionFeedback.created_by_user_id == User.user_id)
-        .filter(DBDetectionFeedback.detection_run_id == detection_run_id)
-        .filter(DBDetectionFeedback.feedback_id == feedback_id)
-        .one_or_none()
-    )
-    if row is None:
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            detail={"error_description": "Detection feedback not found"},
-        )
-
-    feedback, email = row
-    return _serialize_feedback(feedback, email)
-
-
-# ---------------------------------------------------------------------------
 # GET /admin/analytics/forecast-quality
 # ---------------------------------------------------------------------------
 
@@ -1745,3 +1346,8 @@ def get_forecast_quality(
         metrics=metrics,
         points=points,
     )
+
+
+router.include_router(detections.router)
+router.include_router(detection_lists.router)
+router.include_router(detection_exports.router)

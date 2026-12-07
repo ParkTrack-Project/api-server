@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..db_models import ConfidenceLevel, OccupancyObservation, ParkingZone, User
+from ..db_models import Camera, ConfidenceLevel, OccupancyObservation, ParkingZone, User
 from ..dependencies import require
 from ..schemas.occupancy import (
     CreateOccupancyRequest,
@@ -22,6 +22,7 @@ from ..schemas.occupancy import (
     UpdateOccupancyRequest,
 )
 from ..schemas.sources import SourceErrorCode
+from ..services.detection_freshness import detection_freshness_cutoff
 from ..services.detections import detection_status
 from ..services.snapshot_storage import public_observation_metadata
 from ..services.source_diagnostics import record_camera_ingestion
@@ -150,8 +151,26 @@ def list_occupancy(
     latest_only:  bool          = False,
     bbox:         str    | None = None,
     view:         str           = "observations",
+    is_active:    bool   | None = None,
 ):
     query = db.query(OccupancyObservation)
+
+    if view == "map":
+        if is_active is False:
+            return []
+        if at is None:
+            at = datetime.now(timezone.utc)
+        elif at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        query = (
+            query.join(OccupancyObservation.zone)
+            .join(ParkingZone.camera)
+            .filter(
+                ParkingZone.is_active.is_(True),
+                Camera.is_active.is_(True),
+                OccupancyObservation.observed_at >= detection_freshness_cutoff(at),
+            )
+        )
 
     if zone_id is not None:
         query = query.filter(OccupancyObservation.zone_id == zone_id)
@@ -199,9 +218,8 @@ def list_occupancy(
             .filter(ranked_sq.c.rn == 1)
         )
 
-    # Если at не указан, но нужен последний срез для карты или latest_only=true,
-    # оставляем старую идею: по одной последней записи на каждую зону.
-    elif view == "map" or latest_only:
+    # Без at параметр latest_only оставляет по одной последней записи на зону.
+    elif latest_only:
         ranked_sq = (
             query
             .with_entities(
@@ -279,6 +297,7 @@ def list_occupancy(
                 pay=zone.pay,
                 zone_type=zone.zone_type.value,
                 location_type=zone.location_type.value if zone.location_type else None,
+                is_private=zone.is_private,
                 is_accessible=zone.is_accessible,
                 is_active=zone.is_active,
             ))

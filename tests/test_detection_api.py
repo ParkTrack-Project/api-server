@@ -20,6 +20,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 from src.database import get_db
 from src.dependencies import create_access_token
 from src.main import app
+from src.routers import analytics
 from src.routers import detection_exports as export_routes
 from src.services import detection_freshness
 from src.services import detection_exports as worker, snapshot_storage
@@ -239,6 +240,29 @@ def test_map_views_use_zone_and_camera_activity_and_the_correct_freshness_refere
         FROM parking_zones
     """, now=now, predicted_for=now + timedelta(hours=1))
     assert set(map_items("forecasts", at=(now + timedelta(hours=1)).isoformat())) == {1, 2}
+
+
+def test_detector_health_checks_offline_before_configured_low_confidence(env, monkeypatch):
+    monkeypatch.setattr(detection_freshness, "_freshness_window", timedelta(seconds=300))
+    monkeypatch.setattr(analytics, "LOW_CONFIDENCE_THRESHOLD", 0.6)
+    monkeypatch.setattr(analytics, "STALE_THRESHOLD_SECONDS", 120)
+    now = datetime.now(timezone.utc)
+    env.observe(zone=1, time=now - timedelta(seconds=330), confidence=0.5)
+    env.observe(zone=2, time=now - timedelta(seconds=200))
+    env.observe(zone=3, camera=2, partner=2, time=now - timedelta(seconds=30), confidence=0.5)
+    env.observe(zone=4, camera=3, time=now - timedelta(seconds=400), metadata={"status": "failed"})
+
+    response = env.req("GET", "/detector-health", user=1, params={
+        "from": (now - timedelta(minutes=10)).isoformat(),
+        "to": now.isoformat(),
+    })
+    assert response.status_code == 200, response.text
+    assert {row["zone_id"]: row["status"] for row in response.json()["items"]} == {
+        1: "offline",
+        2: "stale",
+        3: "low_confidence",
+        4: "error",
+    }
 
 
 def test_real_ingestion_groups_zone_observations(env):

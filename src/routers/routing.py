@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..db_models import (
+    Camera,
     Forecast,
     GlobalRole,
     ParkingZone,
@@ -37,6 +38,7 @@ from ..schemas.routing import (
     SearchRoutingResponse,
     UpdateRouteRequest,
 )
+from ..services.detections import zone_has_fresh_detection
 
 router = APIRouter(prefix="/routing", tags=["Routing"])
 
@@ -642,7 +644,11 @@ def _base_zone_query(
     include_accessible: bool | None,
     selected_zone_id: int | None,
 ):
-    query = db.query(ParkingZone).filter(ParkingZone.is_active.is_(True))
+    query = db.query(ParkingZone).join(ParkingZone.camera).filter(
+        ParkingZone.is_active.is_(True),
+        Camera.is_active.is_(True),
+        zone_has_fresh_detection(datetime.now(timezone.utc)),
+    )
 
     if selected_zone_id is not None:
         return query.filter(ParkingZone.parking_zone_id == selected_zone_id)
@@ -776,17 +782,10 @@ def _query_zone_targets_near_anchor(
     settings: _RoutingSettings,
 ) -> list[_ZoneTarget]:
     required_count = _required_cluster_pool_size(limit, settings)
+    base_query = _base_zone_query(db, max_pay, include_accessible, selected_zone_id)
 
     if selected_zone_id is not None:
-        zone = (
-            _base_zone_query(
-                db=db,
-                max_pay=max_pay,
-                include_accessible=include_accessible,
-                selected_zone_id=selected_zone_id,
-            )
-            .one_or_none()
-        )
+        zone = base_query.one_or_none()
 
         if zone is None:
             return []
@@ -805,13 +804,7 @@ def _query_zone_targets_near_anchor(
         if query_number > 1 and _remaining_seconds(deadline) <= 0.05:
             break
 
-        query = _base_zone_query(
-            db=db,
-            max_pay=max_pay,
-            include_accessible=include_accessible,
-            selected_zone_id=None,
-        )
-
+        query = base_query
         if radius is not None:
             query = _apply_bounding_box_filter(
                 query=query,

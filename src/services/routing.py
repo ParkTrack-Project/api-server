@@ -18,8 +18,9 @@ from urllib import error, parse, request
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from ..db_models import Forecast, ParkingZone
+from ..db_models import Camera, Forecast, ParkingZone
 from ..schemas.routing import GeoPoint, RouteCandidate
+from .detections import zone_has_fresh_detection
 
 # ---------------------------------------------------------------------------
 # Геометрия и локальный fallback
@@ -397,7 +398,11 @@ def search_candidates(
     """
     now = datetime.now(timezone.utc)
 
-    query = db.query(ParkingZone).filter(ParkingZone.is_active.is_(True))
+    query = db.query(ParkingZone).join(ParkingZone.camera).filter(
+        ParkingZone.is_active.is_(True),
+        Camera.is_active.is_(True),
+        zone_has_fresh_detection(now),
+    )
 
     if max_pay is not None:
         query = query.filter(ParkingZone.pay <= max_pay)

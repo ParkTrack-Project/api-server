@@ -51,6 +51,7 @@ class OccupancyMapItem(BaseModel):
     pay:              int
     zone_type:        str
     location_type:    str | None
+    is_private:       bool | None = None
     is_accessible:    bool | None
     is_active:        bool
 

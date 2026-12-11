@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Annotated, Any
@@ -38,6 +39,7 @@ from ..schemas.analytics import (
 )
 
 from ..schemas.analytics import to_utc as _to_utc
+from ..services.detection_freshness import detection_freshness_cutoff
 from ..services.detections import detection_status as _detection_status
 from . import detection_exports, detection_lists, detections
 
@@ -53,9 +55,8 @@ GRANULARITY_ORDER = ("5m", "15m", "1h", "1d")
 DEFAULT_GRANULARITY = "1h"
 MAX_SERIES_POINTS = 1000
 
-LOW_CONFIDENCE_THRESHOLD = 0.40
-ONLINE_MAX_AGE_SEC = 5 * 60
-STALE_MAX_AGE_SEC = 30 * 60
+LOW_CONFIDENCE_THRESHOLD = float(os.getenv("DETECTION_LOW_CONFIDENCE_THRESHOLD", "0.40"))
+STALE_THRESHOLD_SECONDS = int(os.getenv("DETECTION_STALE_THRESHOLD_SECONDS", "300"))
 
 DETECTOR_HEALTH_STATUSES = {
     "online",
@@ -651,15 +652,18 @@ def _detector_status(
     if last_update_at is None:
         return "no_data"
 
+    now = _to_utc(now)
+    last_update_at = _to_utc(last_update_at)
+    if last_update_at < detection_freshness_cutoff(now):
+        return "offline"
+
     if confidence is not None and confidence < LOW_CONFIDENCE_THRESHOLD:
         return "low_confidence"
 
-    age_seconds = max(0.0, (_to_utc(now) - _to_utc(last_update_at)).total_seconds())
-    if age_seconds <= ONLINE_MAX_AGE_SEC:
-        return "online"
-    if age_seconds <= STALE_MAX_AGE_SEC:
+    age_seconds = (now - last_update_at).total_seconds()
+    if age_seconds > STALE_THRESHOLD_SECONDS:
         return "stale"
-    return "offline"
+    return "online"
 
 
 # ---------------------------------------------------------------------------

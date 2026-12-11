@@ -4,12 +4,12 @@ from datetime import datetime, timezone
 from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..db_models import Camera, LocationType, ParkingZone, Partner, User, ZoneType
+from ..db_models import Camera, LocationType, OccupancyObservation, ParkingZone, Partner, User, ZoneType
 from ..dependencies import get_effective_permissions, require, resolve_current_user
 from ..schemas.zones import (
     CreateZoneRequest,
@@ -18,6 +18,8 @@ from ..schemas.zones import (
     ZoneMapItemResponse,
     ZoneResponse,
 )
+from ..services.detection_freshness import detection_freshness_cutoff
+from ..services.detections import status_column
 
 router = APIRouter(prefix="/zones", tags=["Parking Zones"])
 
@@ -101,6 +103,7 @@ def list_zones(
     top:            int          = 100,
     offset:         int          = 0,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(HTTPBearer(auto_error=False))] = None,
+    fresh_only:     bool         = True,
 ):
     if view != "map":
         current_user = resolve_current_user(credentials=credentials, db=db)
@@ -111,6 +114,21 @@ def list_zones(
             )
 
     query = db.query(ParkingZone)
+
+    if view == "map":
+        query = query.join(ParkingZone.camera).filter(
+            ParkingZone.is_active.is_(True),
+            Camera.is_active.is_(True),
+        )
+        if fresh_only:
+            now = datetime.now(timezone.utc)
+            has_fresh_detection = select(1).where(
+                OccupancyObservation.zone_id == ParkingZone.parking_zone_id,
+                OccupancyObservation.source_type == "camera_cv",
+                OccupancyObservation.observed_at.between(detection_freshness_cutoff(now), now),
+                status_column() != "failed",
+            ).exists()
+            query = query.filter(has_fresh_detection)
 
     if camera_id is not None:
         query = query.filter(ParkingZone.camera_id == camera_id)

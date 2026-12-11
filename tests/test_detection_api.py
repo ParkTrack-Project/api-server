@@ -20,7 +20,9 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 from src.database import get_db
 from src.dependencies import create_access_token
 from src.main import app
+from src.routers import analytics
 from src.routers import detection_exports as export_routes
+from src.services import detection_freshness
 from src.services import detection_exports as worker, snapshot_storage
 from src.services.export_storage import ArchiveStorage
 
@@ -191,6 +193,76 @@ def env(engine, monkeypatch):
     yield Environment(engine, client, s3, archive)
     client.close()
     app.dependency_overrides.clear()
+
+
+def test_map_views_use_zone_and_camera_activity_and_the_correct_freshness_reference(env, monkeypatch):
+    freshness_window = timedelta(seconds=60)
+    monkeypatch.setattr(detection_freshness, "_freshness_window", freshness_window)
+    env.execute("UPDATE parking_zones SET is_active = FALSE WHERE parking_zone_id = 4")
+    now = datetime.now(timezone.utc)
+    env.observe(zone=1, time=now - timedelta(seconds=20))
+    env.observe(zone=2, time=now - timedelta(seconds=61))
+    env.observe(zone=2, time=now, source="manual")
+    env.observe(zone=3, camera=2, partner=2, time=now, metadata={"status": "failed"})
+    env.observe(zone=4, camera=3, time=now)
+
+    def map_items(endpoint, **params):
+        response = env.client.get(f"/api/v1/{endpoint}", params={"view": "map", **params})
+        assert response.status_code == 200, response.text
+        return {item["zone_id"]: item for item in response.json()}
+
+    assert set(map_items("zones")) == {1}
+    assert set(map_items("zones", fresh_only="false")) == {1, 2, 3}
+
+    env.observe(zone=3, camera=2, partner=2, time=now)
+    assert set(map_items("zones")) == {1, 3}
+    env.execute("UPDATE cameras SET is_active = FALSE WHERE camera_id = 2")
+    assert set(map_items("zones")) == {1}
+    assert set(map_items("zones", fresh_only="false")) == {1, 2}
+
+    historical_at = now - timedelta(days=1)
+    boundary = historical_at - freshness_window
+    env.observe(zone=1, time=boundary)
+    env.observe(zone=2, time=boundary - timedelta(seconds=1))
+    env.observe(zone=3, camera=1, time=historical_at)
+    env.observe(zone=4, camera=3, time=historical_at)
+    historical = map_items("occupancy", at=historical_at.isoformat())
+    assert set(historical) == {1}
+    assert datetime.fromisoformat(historical[1]["observed_at"]) == boundary
+    assert {
+        row["zone_id"] for row in env.client.get("/api/v1/occupancy", params={"at": historical_at.isoformat()}).json()
+    } == {1, 2, 3, 4}
+
+    env.execute("""
+        INSERT INTO forecasts (zone_id, model_type, generated_at, predicted_for,
+                               capacity, predicted_occupied, probability_free_space, confidence)
+        SELECT parking_zone_id, 'test', :now, :predicted_for, 12, 3, 0.9, 0.8
+        FROM parking_zones
+    """, now=now, predicted_for=now + timedelta(hours=1))
+    assert set(map_items("forecasts", at=(now + timedelta(hours=1)).isoformat())) == {1, 2}
+
+
+def test_detector_health_checks_offline_before_configured_low_confidence(env, monkeypatch):
+    monkeypatch.setattr(detection_freshness, "_freshness_window", timedelta(seconds=300))
+    monkeypatch.setattr(analytics, "LOW_CONFIDENCE_THRESHOLD", 0.6)
+    monkeypatch.setattr(analytics, "STALE_THRESHOLD_SECONDS", 120)
+    now = datetime.now(timezone.utc)
+    env.observe(zone=1, time=now - timedelta(seconds=330), confidence=0.5)
+    env.observe(zone=2, time=now - timedelta(seconds=200))
+    env.observe(zone=3, camera=2, partner=2, time=now - timedelta(seconds=30), confidence=0.5)
+    env.observe(zone=4, camera=3, time=now - timedelta(seconds=400), metadata={"status": "failed"})
+
+    response = env.req("GET", "/detector-health", user=1, params={
+        "from": (now - timedelta(minutes=10)).isoformat(),
+        "to": now.isoformat(),
+    })
+    assert response.status_code == 200, response.text
+    assert {row["zone_id"]: row["status"] for row in response.json()["items"]} == {
+        1: "offline",
+        2: "stale",
+        3: "low_confidence",
+        4: "error",
+    }
 
 
 def test_real_ingestion_groups_zone_observations(env):

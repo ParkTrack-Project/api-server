@@ -309,7 +309,6 @@ class ForecastEndpointTests(unittest.TestCase):
             at=request_at,
             latest_model_only=False,
             bbox="34.3471,61.78765,34.36887,61.79272",
-            is_active=True,
             view="map",
         )
 

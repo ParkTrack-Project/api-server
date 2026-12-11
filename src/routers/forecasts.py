@@ -222,7 +222,7 @@ def _map_forecasts_statement(
     """
     params: dict[str, object] = {"at": at}
     forecast_filters = ["f.zone_id = z.parking_zone_id"]
-    zone_filters: list[str] = []
+    zone_filters = ["c.is_active IS TRUE"]
 
     optional_forecast_filters = (
         ("camera_id", camera_id, "f.camera_id = :camera_id"),
@@ -310,6 +310,7 @@ def _map_forecasts_statement(
             z.is_accessible,
             z.is_active
         FROM parking_zones AS z
+        JOIN cameras AS c ON c.camera_id = z.camera_id
         {latest_generation_join}
         CROSS JOIN LATERAL (
             SELECT candidate.forecast_id
@@ -427,6 +428,8 @@ def list_forecasts(
                             detail={"error_description": "Parameter 'at' is required for view=map"})
 
     if view == "map":
+        if is_active is False:
+            return []
         return _list_map_forecasts(
             db=db,
             at=at,
@@ -439,7 +442,7 @@ def list_forecasts(
             from_=from_,
             to=to,
             bbox=bbox,
-            is_active=is_active,
+            is_active=True,
             latest_model_only=latest_model_only,
         )
 

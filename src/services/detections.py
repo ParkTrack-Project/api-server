@@ -6,11 +6,12 @@ from sqlalchemy.orm import Session, aliased
 
 from ..db_models import (
     Camera, DetectionFeedback as Feedback, DetectionRun as Run, GlobalRole,
-    OccupancyObservation as Observation, User,
+    OccupancyObservation as Observation, ParkingZone, User,
 )
 from ..dependencies import active_partner_ids_query, get_effective_permissions, is_api_token_authenticated
 from ..schemas.analytics import DetectionFeedback, DetectionFeedbackSummary, DetectionRun, to_utc
 from .analytics_pagination import api_error
+from .detection_freshness import detection_freshness_cutoff
 from .snapshot_storage import snapshot_reference_from_metadata
 
 ANALYTICS_PREFIX = "/api/v1/admin/analytics"
@@ -184,6 +185,15 @@ def status_column():
          .is_not(None), "failed"),
         else_="success",
     )
+
+
+def zone_has_fresh_detection(reference_time: datetime):
+    return select(1).where(
+        Observation.zone_id == ParkingZone.parking_zone_id,
+        Observation.source_type == "camera_cv",
+        Observation.observed_at.between(detection_freshness_cutoff(reference_time), reference_time),
+        status_column() != "failed",
+    ).exists()
 
 
 def model_version_column():

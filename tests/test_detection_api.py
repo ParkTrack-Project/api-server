@@ -242,6 +242,42 @@ def test_map_views_use_zone_and_camera_activity_and_the_correct_freshness_refere
     assert set(map_items("forecasts", at=(now + timedelta(hours=1)).isoformat())) == {1, 2}
 
 
+@pytest.mark.parametrize("mode", ["find_parking", "route_to_destination"])
+@pytest.mark.parametrize("use_forecast", [False, True])
+def test_routing_search_excludes_zones_without_fresh_detections(env, monkeypatch, mode, use_forecast):
+    monkeypatch.setattr(detection_freshness, "_freshness_window", timedelta(seconds=300))
+    monkeypatch.setattr(analytics, "STALE_THRESHOLD_SECONDS", 120)
+    monkeypatch.delenv("GEOAPIFY_API_KEY", raising=False)
+    env.execute("UPDATE parking_zones SET centroid_latitude = 55.75, centroid_longitude = 37.61")
+    env.execute("UPDATE cameras SET is_active = FALSE WHERE camera_id = 2")
+    env.execute("UPDATE parking_zones SET is_active = FALSE WHERE parking_zone_id = 4")
+    now = datetime.now(timezone.utc)
+    env.observe(zone=1, time=now - timedelta(seconds=200))
+    env.observe(zone=2, time=now - timedelta(seconds=330))
+    env.observe(zone=2, time=now, source="manual")
+    env.observe(zone=2, time=now, metadata={"status": "failed"})
+    env.observe(zone=3, camera=2, partner=2, time=now)
+    env.observe(zone=4, camera=3, time=now)
+
+    request = {
+        "mode": mode,
+        "origin": {"latitude": 55.75, "longitude": 37.61},
+        "use_forecast": use_forecast,
+    }
+    if mode == "route_to_destination":
+        request["destination"] = {"latitude": 55.751, "longitude": 37.61}
+
+    response = env.client.post("/api/v1/routing/search", json=request)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["total_candidates"] == 1
+    assert [item["zone_id"] for item in result["candidates"]] == [1]
+
+    response = env.client.post("/api/v1/routing/new", json={**request, "selected_zone_id": 2})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_description"] == "No suitable parking zones found"
+
+
 def test_detector_health_checks_offline_before_configured_low_confidence(env, monkeypatch):
     monkeypatch.setattr(detection_freshness, "_freshness_window", timedelta(seconds=300))
     monkeypatch.setattr(analytics, "LOW_CONFIDENCE_THRESHOLD", 0.6)

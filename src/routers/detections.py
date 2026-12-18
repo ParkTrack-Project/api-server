@@ -2,7 +2,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import Field
-from sqlalchemy import delete, func, literal, select, update
+from sqlalchemy import case, delete, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -82,7 +82,7 @@ def _detection_page(db, user, params, filters, *scope, frames=True):
     id_column = Run.detection_run_id if frames else OccupancyObservation.observation_id
     filters.extend(period_filters(time_column, params))
     if params.status is not None:
-        filters.append(status_column() == params.status)
+        filters.append(func.coalesce(Run.status, status_column()) == params.status)
     if params.my_rating is not None:
         rating = own_rating(user)
         filters.append(rating.is_(None) if params.my_rating == "unreviewed" else rating == params.my_rating)
@@ -135,10 +135,14 @@ def list_detections(current_user: AnalyticsUser, db: Db, params: Annotated[Regis
     if params.confidence_min is not None and params.confidence_max is not None:
         if params.confidence_min > params.confidence_max:
             raise api_error(400, "confidence_min must be less than or equal to confidence_max")
-    if params.confidence_min is not None:
-        filters.append(OccupancyObservation.confidence >= params.confidence_min)
-    if params.confidence_max is not None:
-        filters.append(OccupancyObservation.confidence <= params.confidence_max)
+    if params.confidence_min is not None or params.confidence_max is not None:
+        lower = params.confidence_min if params.confidence_min is not None else 0
+        upper = params.confidence_max if params.confidence_max is not None else 1
+        matches = OccupancyObservation.confidence.between(lower, upper)
+        usable = select(1).where(
+            OccupancyObservation.canonical_detection_run_id == Run.detection_run_id, matches
+        ).correlate(Run).exists()
+        filters.append(case((Run.attempt_id.is_not(None), usable), else_=matches))
 
     return _detection_page(db, current_user, params, filters, "detections")
 
@@ -146,12 +150,12 @@ def list_detections(current_user: AnalyticsUser, db: Db, params: Annotated[Regis
 @router.get("/detections/{detection_run_id}", response_model=DetectionRun, response_model_exclude_unset=True)
 def get_detection_run(detection_run_id: int, current_user: AnalyticsUser, db: Db):
     row = get_detection(db, current_user, detection_run_id)
-    return serialize_runs(db, current_user, [row], frames=row[0].observation_id != detection_run_id)[0]
+    return serialize_runs(db, current_user, [row], frames=row[0] is None or row[0].observation_id != detection_run_id)[0]
 
 
 def _artifact_response(db: Session, user: User, detection_id: int, variant: str):
     observation, run_id, camera_id, _ = get_detection(db, user, detection_id)
-    metadata = load_artifacts(db, {run_id})[run_id].metadata(observation.observation_id)
+    metadata = load_artifacts(db, {run_id})[run_id].metadata(observation.observation_id if observation else None)
     db.rollback()
     try:
         artifact = read_snapshot_from_metadata(metadata, camera_id=camera_id, variant=variant)

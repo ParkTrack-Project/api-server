@@ -9,12 +9,12 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..services.attempts import lock_cameras
 from ..db_models import Camera, LocationType, ParkingZone, Partner, User, ZoneType
 from ..dependencies import get_effective_permissions, require, resolve_current_user
 from ..schemas.zones import (
     CreateZoneRequest,
     UpdateZoneRequest,
-    ZoneListResponse,
     ZoneMapItemResponse,
     ZoneResponse,
 )
@@ -76,6 +76,19 @@ def _serialize_map(z: ParkingZone, db: Session) -> ZoneMapItemResponse:
         occupancy_updated_at=z.occupancy_updated_at,
         is_active=z.is_active,
     )
+
+def _locked_zone(db, zone_id, target=None):
+    for _ in range(3):
+        zone = _get_zone_or_404(db, zone_id)
+        original = zone.camera_id
+        lock_cameras(db, original, target)
+        db.expire(zone)
+        zone = _get_zone_or_404(db, zone_id)
+        if zone.camera_id == original:
+            return zone
+        db.rollback()
+    raise HTTPException(503, detail={"error_description": "Zone changed concurrently"})
+
 
 def _get_zone_or_404(db: Session, zone_id: int) -> ParkingZone:
     zone = db.query(ParkingZone).filter(ParkingZone.parking_zone_id == zone_id).one_or_none()
@@ -343,6 +356,7 @@ def create_zone(
             },
         )
 
+    lock_cameras(db, camera.camera_id)
     capacity = _to_int(body.capacity, default=0, min_value=0)
     pay = _to_int(body.pay, default=0, min_value=0)
 
@@ -424,7 +438,7 @@ def update_zone(
     current_user: Annotated[User, require("zones.update")],
     db: Annotated[Session, Depends(get_db)],
 ):
-    zone = _get_zone_or_404(db, zone_id)
+    zone = _locked_zone(db, zone_id, body.camera_id)
 
     update_data = body.model_dump(exclude_none=True)
 
@@ -459,7 +473,7 @@ def delete_zone(
     current_user: Annotated[User, require("zones.delete")],
     db: Annotated[Session, Depends(get_db)],
 ):
-    zone = _get_zone_or_404(db, zone_id)
+    zone = _locked_zone(db, zone_id)
     db.delete(zone)
     db.commit()
     return None

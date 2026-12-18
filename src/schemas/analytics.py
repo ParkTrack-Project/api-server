@@ -158,7 +158,23 @@ class DetectionFeedbackSummary(BaseModel):
     incorrect: int
 
 
+class DetectionZone(BaseModel):
+    zone_id: int
+    occupied: int | None = None
+    confidence: float | None = None
+    capacity: int | None = None
+    free_count: int | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+
+
 class DetectionRun(BaseModel):
+    zones: list[DetectionZone] | None = None
+    snapshots_status: str | None = None
+    snapshots_error_code: str | None = None
+    snapshots_error_message: str | None = None
+    artifact_errors: dict | None = None
+    config_changed: bool = False
     detection_run_id: int
     canonical_detection_run_id: int
     camera_id: int
@@ -168,7 +184,7 @@ class DetectionRun(BaseModel):
     started_at: UTCDateTime
     finished_at: UTCDateTime | None
     status: DetectionStatus
-    processing_time_ms: int | None
+    processing_time_ms: int | float | None
     model_version: str | None
     detected_cars_count: int | None
     occupied_count: int | None

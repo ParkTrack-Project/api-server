@@ -1,11 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.orm import Session, aliased
 
 from ..db_models import (
-    Camera, DetectionFeedback as Feedback, DetectionRun as Run, GlobalRole,
+    Camera, ConfidenceLevel, DetectionFeedback as Feedback, DetectionRun as Run, GlobalRole,
     OccupancyObservation as Observation, ParkingZone, User,
 )
 from ..dependencies import active_partner_ids_query, get_effective_permissions, is_api_token_authenticated
@@ -18,6 +18,17 @@ ANALYTICS_PREFIX = "/api/v1/admin/analytics"
 DETECTION_STATUSES = ("success", "partial", "failed")
 VARIANTS = ("raw", "annotated", "labels")
 FEEDBACK_ORDER = (Feedback.created_at.desc(), Feedback.feedback_id.desc())
+
+
+def confidence_level(confidence: float) -> ConfidenceLevel:
+    if confidence >= 0.85:
+        return ConfidenceLevel.high
+    elif confidence >= 0.65:
+        return ConfidenceLevel.medium
+    elif confidence >= 0.40:
+        return ConfidenceLevel.low
+    else:
+        return ConfidenceLevel.very_low
 
 
 def camera_scope(user: User, permission: str = "analytics.view"):
@@ -51,7 +62,7 @@ def _member_exists(run_id):
 
 def accessible_run_ids(user: User):
     return select(Run.detection_run_id).join(Camera, Camera.camera_id == Run.camera_id).where(
-        camera_scope(user), _member_exists(Run.detection_run_id),
+        camera_scope(user), or_(Run.attempt_id.is_not(None), _member_exists(Run.detection_run_id)),
     )
 
 
@@ -63,7 +74,7 @@ def resolve_run_ids(db: Session, ids: set[int]) -> dict[int, int]:
     remaining = ids - aliases.keys()
     if remaining:
         aliases.update((run_id, run_id) for run_id in db.scalars(
-            select(Run.detection_run_id).where(Run.detection_run_id.in_(remaining), _member_exists(Run.detection_run_id))
+            select(Run.detection_run_id).where(Run.detection_run_id.in_(remaining), or_(Run.attempt_id.is_not(None), _member_exists(Run.detection_run_id)))
         ))
     return aliases
 
@@ -84,7 +95,8 @@ def runs_query(*, frames: bool = True):
             .correlate(Run)
             .scalar_subquery()
         )
-        statement = statement.join(Observation, Observation.observation_id == first_observation)
+        statement = statement.outerjoin(Observation, Observation.observation_id == first_observation).where(
+            or_(Run.attempt_id.is_not(None), Observation.observation_id.is_not(None)))
     else:
         statement = statement.join(Observation, Observation.canonical_detection_run_id == Run.detection_run_id)
     return statement.join(Camera, Camera.camera_id == Run.camera_id)
@@ -95,7 +107,7 @@ def get_detection(db: Session, user: User, detection_id: int, permission: str = 
     if detection_id not in aliases:
         raise api_error(404, "Detection run not found")
     run_id = aliases[detection_id]
-    statement = runs_query(frames=False).where(Run.detection_run_id == run_id)
+    statement = runs_query(frames=run_id == detection_id).where(Run.detection_run_id == run_id)
     # Prefer the exact legacy observation, falling back to another member of the run.
     row = db.execute(statement.add_columns(camera_scope(user, permission)).order_by(
         (Observation.observation_id == detection_id).desc(), Observation.observation_id,
@@ -109,9 +121,10 @@ def get_detection(db: Session, user: User, detection_id: int, permission: str = 
 
 def zone_matches(zone_id: int):
     member = aliased(Observation)
-    return select(1).where(
+    return or_(select(1).where(
         member.canonical_detection_run_id == Run.detection_run_id, member.zone_id == zone_id,
-    ).exists()
+    ).exists(), *(Run.metadata_json[key].contains([{"zone_id": zone_id}])
+                  for key in ("zone_errors", "unapplied_zone_results")))
 
 
 def own_rating(user: User):
@@ -156,13 +169,14 @@ def _published_artifact_url(metadata, variant: str):
 
 def has_artifact(variant: str):
     member = aliased(Observation)
-    return select(1).where(
+    return case((Run.attempt_id.is_not(None), Run.metadata_json["snapshots"][variant].is_not(None)),
+        else_=select(1).where(
         member.canonical_detection_run_id == Run.detection_run_id,
         or_(
             _published_artifact_url(member.metadata_json, variant).is_not(None),
             func.detection_artifact(member.metadata_json, variant).is_not(None),
         ),
-    ).exists()
+    ).exists())
 
 
 def metadata_value(metadata: dict, *keys: str):
@@ -198,7 +212,8 @@ def zone_has_fresh_detection(reference_time: datetime):
 
 def model_version_column():
     metadata = Observation.metadata_json
-    return func.coalesce(metadata["model_version"].astext, metadata["detector_model_version"].astext)
+    return case((Run.attempt_id.is_not(None), Run.metadata_json["model_version"].astext),
+                else_=func.coalesce(metadata["model_version"].astext, metadata["detector_model_version"].astext))
 
 
 def _metadata_datetime(value) -> datetime | None:
@@ -238,6 +253,9 @@ class RunArtifacts:
     published_urls: dict[str, str]
     observation_published_urls: dict[int, dict[str, str]]
 
+    attempt: Run | None = None
+    zones: list[dict] = field(default_factory=list)
+
     def metadata(self, observation_id: int | None = None) -> dict:
         return {"snapshots": self.snapshots | self.observation_snapshots.get(observation_id, {})}
 
@@ -251,14 +269,29 @@ def load_artifacts(db: Session, run_ids: set[int]) -> dict[int, RunArtifacts]:
     if not run_ids:
         return result
 
+    for run in db.scalars(select(Run).where(Run.detection_run_id.in_(run_ids), Run.attempt_id.is_not(None))):
+        artifacts = result[run.detection_run_id]
+        artifacts.attempt = run
+        meta = run.metadata_json
+        artifacts.snapshots = meta.get("snapshots", {})
+        artifacts.published_urls = {k: v["url"] for k, v in artifacts.snapshots.items()}
+        for z in meta.get("zone_errors", []) + meta.get("unapplied_zone_results", []):
+            artifacts.zones.append(dict(occupied=None, confidence=None, capacity=None, free_count=None,
+                                        error_code=None, error_message=None) | z)
+            artifacts.zone_ids.append(z["zone_id"])
+
     rows = db.execute(select(
         Observation.canonical_detection_run_id, Observation.observation_id, Observation.zone_id,
-        Observation.metadata_json["snapshots"],
+        Observation.occupied, Observation.capacity, Observation.confidence, Observation.metadata_json["snapshots"],
         *(_published_artifact_url(Observation.metadata_json, variant) for variant in VARIANTS),
     ).where(Observation.canonical_detection_run_id.in_(run_ids)).order_by(Observation.observation_id))
-    for run_id, observation_id, zone_id, snapshots, *published_urls in rows:
+    for run_id, observation_id, zone_id, occupied, capacity, confidence, snapshots, *published_urls in rows:
         artifacts = result[run_id]
         artifacts.zone_ids.append(zone_id)
+        if artifacts.attempt:
+            artifacts.zones.append(dict(zone_id=zone_id, occupied=occupied, confidence=confidence,
+                capacity=capacity, free_count=capacity-occupied, error_code=None, error_message=None))
+            continue
         valid = {variant: snapshots[variant] for variant in VARIANTS
                  if snapshot_reference_from_metadata({"snapshots": snapshots}, variant) is not None}
         artifacts.observation_snapshots[observation_id] = valid
@@ -269,6 +302,7 @@ def load_artifacts(db: Session, run_ids: set[int]) -> dict[int, RunArtifacts]:
         for variant, url in urls.items():
             artifacts.published_urls.setdefault(variant, url)
     for run_id, artifacts in result.items():
+        artifacts.zones.sort(key=lambda z: z["zone_id"])
         artifacts.zone_ids = sorted(set(artifacts.zone_ids))
         artifacts.snapshots.update(artifacts.observation_snapshots.get(run_id, {}))
         artifacts.published_urls.update(artifacts.observation_published_urls.get(run_id, {}))
@@ -278,6 +312,41 @@ def load_artifacts(db: Session, run_ids: set[int]) -> dict[int, RunArtifacts]:
 def _artifact_url(detection_id: int, variant: str) -> str:
     base = f"https://api.parktrack.app{ANALYTICS_PREFIX}/detections/{detection_id}"
     return f"{base}/labels" if variant == "labels" else f"{base}/snapshot?variant={variant}"
+
+
+def attempt_metadata(run):
+    meta = {k: v for k, v in run.metadata_json.items() if not k.startswith("_")}
+    return meta | dict(detector_run_id=str(run.attempt_id), status=run.status,
+        started_at=to_utc(run.started_at).isoformat(), finished_at=to_utc(run.finished_at).isoformat(),
+        processing_time_ms=meta["timings_ms"].get("detection_total"),
+        error_code=run.error_code, error_message=run.error_message)
+
+
+def attempt_detail(artifacts, observation, detection_id, urls):
+    run = artifacts.attempt
+    meta = run.metadata_json
+    zones = artifacts.zones
+    occupied = capacity = confidence = free = None
+    if observation:
+        occupied, capacity, confidence = observation.occupied, observation.capacity, observation.confidence
+        free = capacity - occupied
+    elif zones and run.status == "success" and not meta.get("config_changed"):
+        occupied = sum(z["occupied"] for z in zones)
+        capacity = sum(z["capacity"] for z in zones)
+        confidence = sum(z["confidence"] for z in zones) / len(zones)
+        free = capacity - occupied
+    return DetectionRun(
+        detection_run_id=detection_id, canonical_detection_run_id=run.detection_run_id, camera_id=run.camera_id,
+        zone_id=observation.zone_id if observation else None, zone_ids=artifacts.zone_ids, zones=zones,
+        observed_at=run.observed_at, started_at=run.started_at, finished_at=run.finished_at, status=run.status,
+        error_code=run.error_code, error_message=run.error_message, processing_time_ms=meta["timings_ms"].get("detection_total"),
+        model_version=meta.get("model_version"), detected_cars_count=meta["detected_cars_count"],
+        occupied_count=occupied, capacity=capacity, confidence_avg=confidence, free_count=free,
+        has_feedback=False, my_rating=None, has_raw_snapshot="raw" in urls, has_annotated_snapshot="annotated" in urls,
+        has_labels="labels" in urls, raw_snapshot_url=urls.get("raw"), annotated_snapshot_url=urls.get("annotated"),
+        yolo_labels_url=urls.get("labels"), config_changed=meta.get("config_changed", False),
+        **{k:meta.get(k) for k in ("snapshots_status","snapshots_error_code","snapshots_error_message","artifact_errors")},
+    )
 
 
 def serialize_runs(db: Session, user: User, rows: list, *, frames: bool = True) -> list[DetectionRun]:
@@ -304,30 +373,35 @@ def serialize_runs(db: Session, user: User, rows: list, *, frames: bool = True) 
     for observation, run_id, camera_id, run_time in rows:
         detection_id = run_id if frames else observation.observation_id
         observed_at = run_time if frames else observation.observed_at
-        metadata = observation.metadata_json if isinstance(observation.metadata_json, dict) else {}
         artifacts = artifacts_by_id[run_id]
         urls = artifacts.display_urls(detection_id, None if frames else detection_id)
-        item = DetectionRun(
-            detection_run_id=detection_id, canonical_detection_run_id=run_id,
-            camera_id=camera_id, zone_id=observation.zone_id, zone_ids=artifacts.zone_ids, observed_at=observed_at,
-            started_at=_metadata_datetime(metadata_value(metadata, "started_at", "detection_started_at")) or observed_at,
-            finished_at=_metadata_datetime(metadata_value(metadata, "finished_at", "detection_finished_at"))
-            or observation.ingested_at,
-            status=detection_status(metadata),
-            processing_time_ms=_metadata_int(metadata_value(metadata, "processing_time_ms", "processing_ms", "duration_ms")),
-            model_version=model_version(metadata),
-            detected_cars_count=_metadata_int(metadata_value(metadata, "detected_cars_count", "cars_count", "detections_count")),
-            occupied_count=observation.occupied, free_count=max(observation.capacity - observation.occupied, 0),
-            capacity=observation.capacity, confidence_avg=observation.confidence,
-            error_code=_metadata_string(metadata_value(metadata, "error_code")),
-            error_message=_metadata_string(metadata_value(metadata, "error_message", "error")),
-            has_feedback=run_id in rated_runs, my_rating=my_ratings.get(run_id),
-            has_raw_snapshot="raw" in urls, has_annotated_snapshot="annotated" in urls,
-            has_labels="labels" in urls,
-            raw_snapshot_url=urls.get("raw"),
-            annotated_snapshot_url=urls.get("annotated"),
-            yolo_labels_url=urls.get("labels"),
-        )
+        if artifacts.attempt:
+            item = attempt_detail(artifacts, None if frames else observation, detection_id, urls)
+            item.has_feedback = run_id in rated_runs
+            item.my_rating = my_ratings.get(run_id)
+        else:
+            metadata = observation.metadata_json if isinstance(observation.metadata_json, dict) else {}
+            item = DetectionRun(
+                detection_run_id=detection_id, canonical_detection_run_id=run_id,
+                camera_id=camera_id, zone_id=observation.zone_id, zone_ids=artifacts.zone_ids, observed_at=observed_at,
+                started_at=_metadata_datetime(metadata_value(metadata, "started_at", "detection_started_at")) or observed_at,
+                finished_at=_metadata_datetime(metadata_value(metadata, "finished_at", "detection_finished_at"))
+                or observation.ingested_at,
+                status=detection_status(metadata),
+                processing_time_ms=_metadata_int(metadata_value(metadata, "processing_time_ms", "processing_ms", "duration_ms")),
+                model_version=model_version(metadata),
+                detected_cars_count=_metadata_int(metadata_value(metadata, "detected_cars_count", "cars_count", "detections_count")),
+                occupied_count=observation.occupied, free_count=max(observation.capacity - observation.occupied, 0),
+                capacity=observation.capacity, confidence_avg=observation.confidence,
+                error_code=_metadata_string(metadata_value(metadata, "error_code")),
+                error_message=_metadata_string(metadata_value(metadata, "error_message", "error")),
+                has_feedback=run_id in rated_runs, my_rating=my_ratings.get(run_id),
+                has_raw_snapshot="raw" in urls, has_annotated_snapshot="annotated" in urls,
+                has_labels="labels" in urls,
+                raw_snapshot_url=urls.get("raw"),
+                annotated_snapshot_url=urls.get("annotated"),
+                yolo_labels_url=urls.get("labels"),
+            )
         if show_summary:
             counts = summaries.get(run_id, {})
             item.feedback_summary = DetectionFeedbackSummary(

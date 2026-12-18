@@ -5,6 +5,7 @@ from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 
 from .routers import auth, users, partners, cameras, zones, admin, analytics, sources, occupancy, forecasts, routing, weather
+from .routers import attempts, metrics
 from .database import engine
 from .services.detection_exports import start_export_worker
 
@@ -71,6 +72,8 @@ PREFIX = "/api/v1"
 app.include_router(auth.router,     prefix=PREFIX)
 app.include_router(users.router,    prefix=PREFIX)
 app.include_router(partners.router, prefix=PREFIX)
+app.include_router(metrics.router)
+app.include_router(attempts.router, prefix=PREFIX)
 app.include_router(cameras.router,  prefix=PREFIX)
 app.include_router(zones.router,    prefix=PREFIX)
 app.include_router(admin.router,    prefix=PREFIX)

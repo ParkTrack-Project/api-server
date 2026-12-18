@@ -17,6 +17,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from passlib.context import CryptContext
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .database import get_db
@@ -236,9 +237,13 @@ def _get_api_token_user(db: Session) -> User:
             is_active=False,
         )
         db.add(user)
-        db.commit()
-        db.refresh(user)
-    elif user.is_active or user.global_role != GlobalRole.admin:
+        try:
+            db.commit()
+            db.refresh(user)
+        except IntegrityError:
+            db.rollback()
+            user = db.query(User).filter(User.email == API_TOKEN_USER_EMAIL).one()
+    if user.is_active or user.global_role != GlobalRole.admin:
         user.is_active = False
         user.global_role = GlobalRole.admin
         db.commit()

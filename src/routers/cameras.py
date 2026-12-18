@@ -8,10 +8,13 @@ import numpy as np
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response, StreamingResponse
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..services.attempts import lock_cameras
+from ..services.detections import resolve_run_ids
+from ..db_models import DetectionRun as Run
 from ..db_models import Camera, DataSource, GlobalRole, OccupancyObservation, Partner, User
 from ..dependencies import active_partner_ids, require
 from ..services.snapshot_storage import (
@@ -24,7 +27,6 @@ from ..services.snapshot_storage import (
 )
 from ..schemas.cameras import (
     CameraMapItemResponse,
-    CameraNextResponse,
     CameraResponse,
     CreateCameraRequest,
     UpdateCameraRequest,
@@ -73,18 +75,6 @@ def _serialize_map(c: Camera) -> CameraMapItemResponse:
         title=c.title,
         latitude=c.latitude,
         longitude=c.longitude,
-        partner_id=c.partner_id,
-        is_active=c.is_active,
-    )
-
-
-def _serialize_next(c: Camera) -> CameraNextResponse:
-    return CameraNextResponse(
-        camera_id=c.camera_id,
-        source=c.source,
-        image_width=c.image_width,
-        image_height=c.image_height,
-        calib=c.calib,
         partner_id=c.partner_id,
         is_active=c.is_active,
     )
@@ -211,39 +201,6 @@ def list_cameras(
 
 
 # ---------------------------------------------------------------------------
-# GET /cameras/next
-# Должен быть ДО /{camera_id}, иначе FastAPI съедает маршрут.
-# ---------------------------------------------------------------------------
-
-_camera_cursor: dict[str, int] = {"index": 0}
-
-
-@router.get("/next", response_model=CameraNextResponse)
-def get_next_camera(
-    current_user: Annotated[User, require("cameras.view")],
-    db: Annotated[Session, Depends(get_db)],
-):
-    cameras = (
-        db.query(Camera)
-        .filter(Camera.is_active.is_(True))
-        .order_by(Camera.camera_id)
-        .all()
-    )
-
-    if not cameras:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error_description": "No cameras added"},
-        )
-
-    idx = _camera_cursor["index"] % len(cameras)
-    camera = cameras[idx]
-    _camera_cursor["index"] = idx + 1
-
-    return _serialize_next(camera)
-
-
-# ---------------------------------------------------------------------------
 # POST /cameras/new
 # ---------------------------------------------------------------------------
 
@@ -282,6 +239,8 @@ def create_camera(
         is_active=True,
     )
 
+    camera.camera_id = db.scalar(text("SELECT nextval(pg_get_serial_sequence('cameras','camera_id'))"))
+    lock_cameras(db, camera.camera_id)
     db.add(camera)
     db.flush()
 
@@ -330,6 +289,7 @@ def update_camera(
     current_user: Annotated[User, require("cameras.update")],
     db: Annotated[Session, Depends(get_db)],
 ):
+    lock_cameras(db, camera_id)
     camera = _get_camera_or_404(db, camera_id)
     _ensure_camera_visible(camera, current_user, "cameras.update")
 
@@ -361,6 +321,7 @@ def delete_camera(
     current_user: Annotated[User, require("cameras.delete")],
     db: Annotated[Session, Depends(get_db)],
 ):
+    lock_cameras(db, camera_id)
     camera = _get_camera_or_404(db, camera_id)
     _ensure_camera_visible(camera, current_user, "cameras.delete")
 
@@ -458,29 +419,22 @@ def _stored_snapshot_response(
     requested_variants: tuple[str, ...],
     detection_run_id: int | None = None,
 ) -> Response:
-    query = db.query(OccupancyObservation).filter(
-        OccupancyObservation.camera_id == camera_id
-    )
-    query = query.filter(or_(*[
-        OccupancyObservation.metadata_json["snapshots"].has_key(variant)  # noqa: W601
-        for variant in requested_variants
-    ]))
+    obs = OccupancyObservation
+    legacy = db.query(obs.observation_id.label("id"), obs.observed_at.label("ts"),
+                      obs.metadata_json.label("meta")).join(Run, Run.detection_run_id == obs.canonical_detection_run_id).filter(
+        obs.camera_id == camera_id, Run.attempt_id.is_(None))
+    current = db.query(Run.detection_run_id, Run.observed_at, Run.metadata_json).filter(
+        Run.camera_id == camera_id, Run.attempt_id.is_not(None))
     if detection_run_id is not None:
-        query = query.filter(OccupancyObservation.observation_id == detection_run_id)
-
-    observations = query.order_by(
-        OccupancyObservation.observed_at.desc(),
-        OccupancyObservation.observation_id.desc(),
-    ).limit(1).all()
-
-    selected: tuple[OccupancyObservation, str] | None = None
-    for observation in observations:
-        for variant in requested_variants:
-            if snapshot_reference_from_metadata(observation.metadata_json, variant) is not None:
-                selected = observation, variant
-                break
-        if selected is not None:
-            break
+        canonical = resolve_run_ids(db, {detection_run_id}).get(detection_run_id)
+        legacy = legacy.filter(obs.observation_id == detection_run_id)
+        current = current.filter(Run.detection_run_id == canonical)
+    files = legacy.union_all(current).subquery()
+    row = db.query(files).filter(or_(*[
+        files.c.meta["snapshots"].has_key(v) for v in requested_variants
+    ])).order_by(files.c.ts.desc(), files.c.id.desc()).first()
+    selected = next(((row, v) for v in requested_variants
+                     if row and snapshot_reference_from_metadata(row.meta, v)), None)
 
     if selected is None:
         raise HTTPException(
@@ -489,9 +443,10 @@ def _stored_snapshot_response(
         )
 
     observation, variant = selected
+    db.rollback()
     try:
         artifact = read_snapshot_from_metadata(
-            observation.metadata_json,
+            observation.meta,
             camera_id=camera_id,
             variant=variant,
         )
@@ -518,7 +473,7 @@ def _stored_snapshot_response(
             "Content-Disposition": f'inline; filename="{artifact.filename}"',
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
-            "X-Detection-Run-Id": str(observation.observation_id),
+            "X-Detection-Run-Id": str(observation.id),
             "X-Snapshot-Captured-At": artifact.captured_at,
             "X-Snapshot-Variant": variant,
         },
@@ -529,12 +484,13 @@ def _stored_snapshot_response(
 # GET /cameras/{camera_id}/snapshot
 # ---------------------------------------------------------------------------
 
-def _legacy_get_snapshot(
+@router.get("/{camera_id}/snapshot", response_class=Response, responses=SNAPSHOT_IMAGE_RESPONSES)
+def get_snapshot(
     camera_id: int,
     current_user: Annotated[User, require("cameras.view")],
     db: Annotated[Session, Depends(get_db)],
     annotated: bool = False,
-    last_detection: bool = False,
+    last_detection: bool = True,
     fallback_to_raw: bool = False,
     detection_run_id: int | None = Query(None, ge=1),
 ):
@@ -558,4 +514,4 @@ def _legacy_get_snapshot(
             detection_run_id=detection_run_id,
         )
 
-    return _get_live_raw_snapshot_response(camera)
+    raise HTTPException(400, detail={"error_description": "Use the admin preview for live frames"})

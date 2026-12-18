@@ -9,11 +9,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from PIL import Image
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..db_models import Camera, ParkingZone, Partner, User, DataSource
+from ..services.attempts import latest_id
+from ..db_models import Camera, DetectionRun, ParkingZone, Partner, User, DataSource
 from ..dependencies import require
 from ..routers.partners import _serialize_partner, list_partners
 from ..routers.users import _serialize as _serialize_user, list_users
@@ -80,17 +81,17 @@ class AdminSnapshotInfo(BaseModel):
     metadata:          dict | None
 
 
-def _to_monitor_item(c: Camera) -> AdminCameraMonitorItem:
+def _to_monitor_item(c: Camera, run: DetectionRun | None) -> AdminCameraMonitorItem:
     return AdminCameraMonitorItem(
         camera_id=c.camera_id,
         partner_id=c.partner_id,
         title=c.title,
-        camera_status="unknown",     # статус обновляется внешним CV-сервисом
-        processing_status="unknown",
+        camera_status=("error" if run.status == "failed" else "online") if run else "unknown",
+        processing_status=run.status if run else "unknown",
         last_snapshot_at=c.last_snapshot_at.isoformat() if c.last_snapshot_at else None,
-        last_processed_at=None,
-        last_detection_at=None,
-        last_error=None,
+        last_processed_at=run.finished_at.isoformat() if run else None,
+        last_detection_at=run.started_at.isoformat() if run else None,
+        last_error=run.error_code if run else None,
         source=c.source,
         latitude=c.latitude,
         longitude=c.longitude,
@@ -152,14 +153,19 @@ def admin_list_cameras(
         query = query.filter(Camera.is_active == is_active)
     if q:
         query = query.filter(Camera.title.icontains(q))
-    # camera_status / processing_status хранятся во внешнем сервисе,
-    # в MVP фильтруем только по полям БД
+    query = query.add_entity(DetectionRun).outerjoin(
+        DetectionRun, DetectionRun.detection_run_id == latest_id(Camera.camera_id))
+    if processing_status:
+        query = query.filter(func.coalesce(DetectionRun.status, "unknown") == processing_status)
+    if camera_status:
+        query = query.filter(case((DetectionRun.status.is_(None), "unknown"),
+                                  (DetectionRun.status == "failed", "error"), else_="online") == camera_status)
 
     total = query.count()
     cameras = query.order_by(Camera.camera_id).offset(offset).limit(top).all()
 
     return AdminCameraListResponse(
-        items=[_to_monitor_item(c) for c in cameras],
+        items=[_to_monitor_item(c, run) for c, run in cameras],
         total=total,
         top=top,
         offset=offset,
@@ -180,7 +186,8 @@ def admin_get_camera(
     if camera is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND,
                             detail={"error_description": "Camera not found"})
-    return _to_monitor_item(camera)
+    run = db.query(DetectionRun).filter(DetectionRun.detection_run_id == latest_id(camera_id)).first()
+    return _to_monitor_item(camera, run)
 
 
 # ---------------------------------------------------------------------------

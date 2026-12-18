@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..db_models import (
     Camera,
+    DetectionRun,
     Forecast,
     GlobalRole,
     OccupancyObservation,
@@ -39,6 +40,7 @@ from ..schemas.analytics import (
 )
 
 from ..schemas.analytics import to_utc as _to_utc
+from ..services.attempts import latest_id
 from ..services.detection_freshness import detection_freshness_cutoff
 from ..services.detections import detection_status as _detection_status
 from . import detection_exports, detection_lists, detections
@@ -1196,6 +1198,9 @@ def get_detector_health(
     camera_titles = _camera_title_map(db, {zone.camera_id for zone in zones})
     now = datetime.now(timezone.utc)
 
+    attempts = {run.camera_id: run for run in db.query(DetectionRun).select_from(Camera).join(
+        DetectionRun, DetectionRun.detection_run_id == latest_id(Camera.camera_id)
+    ).filter(Camera.camera_id.in_({z.camera_id for z in zones}))}
     items: list[DetectorHealthRow] = []
 
     for zone in zones:
@@ -1218,6 +1223,12 @@ def get_detector_health(
             latest_metadata,
             now,
         )
+
+        run = attempts.get(zone.camera_id)
+        if run and (run.status == "failed" or any(
+            error["zone_id"] == zone.parking_zone_id for error in run.metadata_json.get("zone_errors", [])
+        )):
+            item_status = "error"
 
         if status_ is not None and item_status != status_:
             continue

@@ -1002,7 +1002,7 @@ def test_worker_recovers_interrupted_upload_and_continues_queue(env):
 
 
 def test_migrations_backfill_historical_runs_and_preserve_existing_feedback(env):
-    latest = ("000019_detection_runs", "000020_detection_lists_exports", "000021_feedback_inbox")
+    latest = ("000019_detection_runs", "000020_detection_lists_exports", "000021_feedback_inbox", "000022_detection_attempts")
     with env.engine.begin() as conn:
         for name in reversed(latest):
             conn.exec_driver_sql((MIGRATIONS / f"{name}.down.sql").read_text(),

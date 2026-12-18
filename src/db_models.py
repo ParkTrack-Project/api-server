@@ -11,7 +11,7 @@ from sqlalchemy import (
     ForeignKey, Integer, String, Text, UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import INET, JSONB
+from sqlalchemy.dialects.postgresql import INET, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, relationship
 
 
@@ -333,6 +333,14 @@ class OccupancyObservation(Base):
 
 class DetectionRun(Base):
     __tablename__ = "detection_runs"
+
+    attempt_id = Column(UUID, unique=True)
+    status = Column(String(16))
+    started_at = Column(DateTime(timezone=True))
+    finished_at = Column(DateTime(timezone=True))
+    error_code = Column(String(64))
+    error_message = Column(Text)
+    metadata_json = Column("metadata", JSONB, nullable=False, server_default="{}")
 
     detection_run_id = Column(Integer, primary_key=True, autoincrement=False)
     camera_id = Column(Integer, ForeignKey("cameras.camera_id", ondelete="SET NULL"))

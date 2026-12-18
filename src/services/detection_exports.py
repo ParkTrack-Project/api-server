@@ -135,6 +135,7 @@ def _build_archive(db, storage, job, stop):
                 # Materialize the batch before releasing the transaction for S3 I/O.
                 batch = [
                     (run_id, camera_id, observed_at, model_version(
+                        artifacts[run_id].attempt.metadata_json if artifacts[run_id].attempt else
                         obs.metadata_json if isinstance(obs.metadata_json, dict) else {},
                     ))
                     for obs, run_id, camera_id, observed_at in rows

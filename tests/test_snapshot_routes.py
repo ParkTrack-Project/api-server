@@ -12,6 +12,6 @@ class SnapshotRouteContractTests(unittest.TestCase):
         self.assertIn("/admin/analytics/detections/{detection_run_id}/snapshot", analytics_paths)
         self.assertIn("/admin/analytics/detections/{detection_run_id}/labels", analytics_paths)
 
-    def test_camera_snapshot_route_stays_out_of_detections_contract(self):
+    def test_camera_snapshot_route_is_registered(self):
         camera_paths = {route.path for route in cameras.router.routes}
-        self.assertNotIn("/cameras/{camera_id}/snapshot", camera_paths)
+        self.assertIn("/cameras/{camera_id}/snapshot", camera_paths)

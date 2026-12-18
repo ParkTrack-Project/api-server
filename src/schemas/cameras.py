@@ -75,11 +75,18 @@ class UpdateCameraRequest(BaseModel):
         return v
 
 
+class TaskZone(BaseModel):
+    zone_id: int
+    image_polygon: Any
+
+
 class CameraNextResponse(BaseModel):
-    camera_id:          int
-    source:             str
-    image_width:        int
-    image_height:       int
-    calib:              Any | None
-    partner_id:         int | None
-    is_active:          bool
+    camera_id: int
+    source: Any
+    image_width: Any
+    image_height: Any
+    calib: Any
+    partner_id: int | None
+    is_active: bool
+    config_version: str
+    zones: list[TaskZone]

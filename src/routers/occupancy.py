@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import json
 from datetime import datetime, timezone
-from typing import Annotated, Any, Union, cast
+from typing import Annotated, Any, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import ValidationError
@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..db_models import Camera, ConfidenceLevel, OccupancyObservation, ParkingZone, User
+from ..db_models import DetectionRun, Camera, OccupancyObservation, ParkingZone, User
 from ..dependencies import require
 from ..schemas.occupancy import (
     CreateOccupancyRequest,
@@ -23,7 +23,7 @@ from ..schemas.occupancy import (
 )
 from ..schemas.sources import SourceErrorCode
 from ..services.detection_freshness import detection_freshness_cutoff
-from ..services.detections import detection_status
+from ..services.detections import attempt_metadata, confidence_level as _confidence_level, detection_status
 from ..services.snapshot_storage import public_observation_metadata
 from ..services.source_diagnostics import record_camera_ingestion
 
@@ -41,16 +41,6 @@ def _free_count(obs: OccupancyObservation, db: Session) -> int:
     ).one_or_none()
     return row[0] if row else (obs.capacity - obs.occupied)
 
-
-def _confidence_level(confidence: float) -> ConfidenceLevel | None:
-    if confidence >= 0.85:
-        return ConfidenceLevel.high
-    elif confidence >= 0.65:
-        return ConfidenceLevel.medium
-    elif confidence >= 0.40:
-        return ConfidenceLevel.low
-    else:
-        return ConfidenceLevel.very_low
 
 def _to_utc_naive(value: datetime) -> datetime:
     if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
@@ -89,7 +79,16 @@ def _confidence_level_value(confidence: float) -> str:
         return "very_low"
 
     return level.value
-def _serialize_obs(obs: OccupancyObservation, db: Session) -> OccupancyObservationResponse:
+
+
+def _serialize_obs(obs: OccupancyObservation, db: Session, runs=None) -> OccupancyObservationResponse:
+    run = None
+    if obs.canonical_detection_run_id:
+        run = (db.get(DetectionRun, obs.canonical_detection_run_id) if runs is None
+               else runs.get(obs.canonical_detection_run_id))
+    metadata = obs.metadata_json
+    if run and run.attempt_id:
+        metadata = (metadata or {}) | attempt_metadata(run)
     return OccupancyObservationResponse(
         observation_id=obs.observation_id,
         zone_id=obs.zone_id,
@@ -104,7 +103,7 @@ def _serialize_obs(obs: OccupancyObservation, db: Session) -> OccupancyObservati
         confidence_level=obs.confidence_level.value if obs.confidence_level else None,
         observed_at=obs.observed_at,
         ingested_at=obs.ingested_at,
-        metadata=public_observation_metadata(obs.metadata_json),
+        metadata=public_observation_metadata(metadata),
         created_by_user_id=obs.created_by_user_id,
     )
 
@@ -304,7 +303,11 @@ def list_occupancy(
         return result
 
     # view=observations (default)
-    return [_serialize_obs(obs, db) for obs in observations]
+    run_ids = {o.canonical_detection_run_id for o in observations if o.canonical_detection_run_id}
+    runs = {run.detection_run_id: run for run in db.query(DetectionRun).filter(
+        DetectionRun.attempt_id.is_not(None), DetectionRun.detection_run_id.in_(run_ids)
+    )} if run_ids else {}
+    return [_serialize_obs(obs, db, runs) for obs in observations]
 
 
 async def _parse_lenient_body(request: Request) -> dict[str, Any]:
@@ -366,6 +369,12 @@ async def create_observation(
             status.HTTP_404_NOT_FOUND,
             detail={"error_description": "Zone not found"},
         )
+
+    if body.source_type == "camera_cv" and body.source_ref and body.source_ref.startswith("attempt:"):
+        if db.query(OccupancyObservation).join(DetectionRun, DetectionRun.detection_run_id ==
+                OccupancyObservation.canonical_detection_run_id).filter(
+                DetectionRun.attempt_id.is_not(None), OccupancyObservation.source_ref == body.source_ref).first():
+            raise HTTPException(409, detail={"error_description": "Attempt already recorded"})
 
     zone_id = body.zone_id
     zone_camera_id = cast(int | None, zone.camera_id)
@@ -539,6 +548,10 @@ def update_observation(
     db:             Annotated[Session, Depends(get_db)],
 ):
     obs = _get_obs_or_404(db, observation_id)
+
+    run = db.get(DetectionRun, obs.canonical_detection_run_id) if obs.canonical_detection_run_id else None
+    if run and run.attempt_id and (body.metadata is not None or body.source_ref is not None):
+        raise HTTPException(409, detail={"error_description": "Use the detection upload endpoint"})
 
     new_capacity = body.capacity if body.capacity is not None else obs.capacity
     new_occupied = body.occupied if body.occupied is not None else obs.occupied

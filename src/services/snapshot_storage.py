@@ -1,4 +1,4 @@
-"""Read and decrypt detection artifacts stored as PTSNAP01 objects in S3."""
+"""Read public JPEG/TXT and authenticated PTSNAP01 artifacts from S3."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import binascii
 import json
 import os
 import struct
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -111,11 +112,6 @@ class SnapshotStorageSettings:
                     )
                 keys[key_id] = _decode_key(encoded_key, "SNAPSHOT_DECRYPTION_KEYS_JSON value")
 
-        if not keys:
-            raise ValueError(
-                "At least one snapshot encryption key must be configured"
-            )
-
         prefix = env.get("SNAPSHOT_S3_PREFIX", "camera-snapshots").strip("/")
         if not prefix:
             raise ValueError("SNAPSHOT_S3_PREFIX must not be empty")
@@ -144,6 +140,8 @@ class SnapshotReference:
     object_key: str
     variant: str
     encryption_key_id: str | None = None
+    captured_at: str | None = None
+    content_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +183,8 @@ def snapshot_reference_from_metadata(
         object_key=object_key,
         variant=variant,
         encryption_key_id=key_id,
+        captured_at=_captured_at_utc(value.get("captured_at")),
+        content_type=value.get("content_type"),
     )
 
 
@@ -242,6 +242,20 @@ class S3SnapshotReader:
     ) -> DecryptedSnapshot:
         self._validate_reference(reference, expected_camera_id, expected_variant)
         container = self._download(reference)
+        if not container.startswith(MAGIC) and not reference.encryption_key_id:
+            labels = expected_variant == "labels"
+            mime = "text/plain; charset=utf-8" if labels else "image/jpeg"
+            extension = ".txt" if labels else ".jpg"
+            if not reference.object_key.endswith(extension) or reference.content_type not in (None, mime):
+                raise SnapshotInvalidError("Invalid public artifact type")
+            if labels:
+                try:
+                    container.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise SnapshotInvalidError("Invalid labels encoding") from exc
+            elif not (container.startswith(b"\xff\xd8") and container.endswith(b"\xff\xd9")):
+                raise SnapshotInvalidError("Invalid JPEG")
+            return DecryptedSnapshot(container, mime, expected_variant + extension, reference.captured_at or "")
         header_prefix, header, nonce, ciphertext = self._parse_container(container)
 
         key_id = reference.encryption_key_id or header.get("key_id")
@@ -288,7 +302,15 @@ class S3SnapshotReader:
         if reference.bucket != self.settings.bucket:
             raise SnapshotInvalidError("Snapshot bucket does not match API configuration")
         expected_prefix = f"{self.settings.prefix}/camera-{expected_camera_id}/"
-        if not reference.object_key.startswith(expected_prefix):
+        key = reference.object_key
+        if not reference.encryption_key_id and key.startswith(self.settings.prefix + "/"):
+            relative = key[len(self.settings.prefix)+1:]
+            extension = "txt" if expected_variant == "labels" else "jpg"
+            if re.fullmatch(r"(?:[a-zA-Z0-9]{32}/){2}[a-zA-Z0-9]{48}\." + extension, relative):
+                return
+            if relative == expected_variant + "." + extension:
+                return
+        if not key.startswith(expected_prefix) or ".." in key.split("/") or "\\" in key:
             raise SnapshotInvalidError("Snapshot object key does not match the detection camera")
 
     def _download(self, reference: SnapshotReference) -> bytes:
@@ -301,7 +323,7 @@ class S3SnapshotReader:
             body = response["Body"]
             try:
                 if isinstance(content_length, int) and content_length > self.settings.max_object_size_bytes:
-                    raise SnapshotInvalidError("Encrypted snapshot is too large")
+                    raise SnapshotInvalidError("Snapshot is too large")
                 container = body.read(self.settings.max_object_size_bytes + 1)
             finally:
                 close = getattr(body, "close", None)
@@ -324,7 +346,7 @@ class S3SnapshotReader:
         if not isinstance(container, bytes):
             container = bytes(container)
         if len(container) > self.settings.max_object_size_bytes:
-            raise SnapshotInvalidError("Encrypted snapshot is too large")
+            raise SnapshotInvalidError("Snapshot is too large")
         return container
 
     @staticmethod

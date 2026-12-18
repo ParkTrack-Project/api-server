@@ -26,8 +26,13 @@ def timestamp(value):
         r"\d{4}-\d\d-\d\d[Tt]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value, re.ASCII
     ):
         raise ValueError("RFC3339 timestamp required")
+    # Python 3.10 requires an explicit UTC offset and 3 or 6 fractional digits.
+    normalized = value.upper()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    normalized = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"), normalized)
     try:
-        dt = datetime.fromisoformat(value.upper()).astimezone(timezone.utc)
+        dt = datetime.fromisoformat(normalized).astimezone(timezone.utc)
     except OverflowError as exc:
         raise ValueError("Invalid timestamp") from exc
     if dt > datetime.now(timezone.utc) + MAX_SKEW:

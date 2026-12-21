@@ -1,6 +1,5 @@
 import hashlib
 import json
-import logging
 import os
 import re
 from collections import Counter
@@ -12,6 +11,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, update, func, text, or_
 from sqlalchemy.dialects.postgresql import insert
 
+from ..request_logging import annotate
 from ..db_models import (
     Camera,
     ParkingZone as Zone,
@@ -21,7 +21,6 @@ from ..db_models import (
 )
 from .detections import camera_scope, confidence_level
 
-logger = logging.getLogger(__name__)
 errors = Counter()
 _counter_lock = Lock()
 
@@ -29,7 +28,7 @@ _counter_lock = Lock()
 def report(operation, code, camera):
     with _counter_lock:
         errors[operation, code] += 1
-    logger.warning("operation=%s error_code=%s camera_id=%d", operation, code, camera)
+    annotate(operation=operation, warning_code=code, camera_id=camera)
 
 
 def fail(status, code, **extra):
@@ -212,6 +211,7 @@ def save_attempt(db, body, user_id):
     else:
         ids = {z.zone_id for z in body.zones + body.zone_errors}
         if not ids <= zones.keys() or (body.status != "failed" and ids != zones.keys()):
+            annotate(missing_zone_ids=sorted(zones.keys() - ids), unknown_zone_ids=sorted(ids - zones.keys()))
             fail(422, "INVALID_ZONE_RESULTS")
     rid = db.scalar(text("SELECT nextval(pg_get_serial_sequence('occupancy_observations','observation_id'))"))
     run = Run(
@@ -303,12 +303,17 @@ def validate_links(files, run):
     for variant, f in files.items():
         ext = "txt" if variant == "labels" else "jpg"
         pattern = re.escape(prefix) + r"/(?:[A-Za-z0-9]{32}/){2}[A-Za-z0-9]{48}\." + ext
-        if (
-            f.bucket != bucket
-            or not re.fullmatch(pattern, f.object_key)
-            or f.url != base + "/" + quote(f.object_key, safe="/")
-            or not run.started_at <= f.captured_at <= run.observed_at
-        ):
+        invalid = []
+        if f.bucket != bucket:
+            invalid.append("bucket")
+        if not re.fullmatch(pattern, f.object_key):
+            invalid.append("object_key")
+        if f.url != base + "/" + quote(f.object_key, safe="/"):
+            invalid.append("url")
+        if not run.started_at <= f.captured_at <= run.observed_at:
+            invalid.append("captured_at")
+        if invalid:
+            annotate(variant=variant, invalid_artifact_fields=invalid)
             fail(422, "VALIDATION_ERROR")
 
 
@@ -332,6 +337,7 @@ def save_upload(db, rid, body):
     if any(k in times and times[k] != v for k, v in body.timings_ms.items()):
         fail(409, "TIMING_CONFLICT")
     if len(times.keys() | body.timings_ms.keys()) > 128:
+        annotate(reason="combined_timings_limit")
         fail(422, "VALIDATION_ERROR")
     data.update(data.pop("metadata"))
     run.metadata_json = meta | data | dict(_patch_hash=fingerprint, timings_ms=times | body.timings_ms)

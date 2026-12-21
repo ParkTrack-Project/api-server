@@ -21,11 +21,15 @@ Timings = Annotated[
 ]
 
 
+class DetectorValidationError(ValueError):
+    """Fixed diagnostic safe for server logs. Never include request values."""
+
+
 def timestamp(value):
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d\d-\d\d[Tt]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)", value, re.ASCII
     ):
-        raise ValueError("RFC3339 timestamp required")
+        raise DetectorValidationError("RFC3339 timestamp required")
     # Python 3.10 requires an explicit UTC offset and 3 or 6 fractional digits.
     normalized = value.upper()
     if normalized.endswith("Z"):
@@ -34,9 +38,9 @@ def timestamp(value):
     try:
         dt = datetime.fromisoformat(normalized).astimezone(timezone.utc)
     except OverflowError as exc:
-        raise ValueError("Invalid timestamp") from exc
+        raise DetectorValidationError("Invalid timestamp") from exc
     if dt > datetime.now(timezone.utc) + MAX_SKEW:
-        raise ValueError("Timestamp too far in future")
+        raise DetectorValidationError("Timestamp too far in future")
     return dt
 
 
@@ -44,7 +48,7 @@ def safe_message(value):
     if not value.strip() or re.search(
         r"(?i)://|traceback|bearer\s|(?:password|secret|token|api[_-]?key|signature)\s*[:=]|[\r\n]", value
     ):
-        raise ValueError("Expected a safe error description")
+        raise DetectorValidationError("Expected a safe error description")
     return value
 
 
@@ -94,31 +98,33 @@ class Attempt(Wire):
         if self.finished_at < self.started_at or (
             self.captured_at and not self.started_at <= self.captured_at <= self.finished_at
         ):
-            raise ValueError("Invalid capture interval")
+            raise DetectorValidationError("Invalid capture interval")
         for group in (self.zones, self.zone_errors):
             group.sort(key=lambda z: z.zone_id)
         ids = [z.zone_id for z in self.zones + self.zone_errors]
         if len(set(ids)) != len(ids) or len(ids) > 128:
-            raise ValueError("Invalid zone IDs")
+            raise DetectorValidationError("Invalid zone IDs")
         if (self.snapshots_status == "pending") != bool(self.zones):
-            raise ValueError("Invalid snapshot state")
+            raise DetectorValidationError("Invalid snapshot state")
         success = self.status == "success"
         if (
             (self.error_code is None) != success
             or (self.error_message is None) != success
             or (success and self.zone_errors)
         ):
-            raise ValueError("Invalid error fields")
+            raise DetectorValidationError("Invalid error fields")
         if self.status == "failed":
             if self.zones or self.detected_cars_count is not None:
-                raise ValueError("Failed attempt has results")
-        elif (
-            self.captured_at is None
-            or self.detected_cars_count is None
-            or self.detected_cars_count < sum(z.occupied for z in self.zones)
-            or "detection_total" not in self.timings_ms
-        ):
-            raise ValueError("Incomplete result")
+                raise DetectorValidationError("Failed attempt has results")
+        else:
+            if self.captured_at is None:
+                raise DetectorValidationError("captured_at is required for results")
+            if self.detected_cars_count is None:
+                raise DetectorValidationError("detected_cars_count is required for results")
+            if self.detected_cars_count < sum(z.occupied for z in self.zones):
+                raise DetectorValidationError("detected_cars_count is less than sum of zones.occupied")
+            if "detection_total" not in self.timings_ms:
+                raise DetectorValidationError("timings_ms.detection_total is required for results")
         if self.status == "partial":
             if (
                 not self.zones
@@ -126,7 +132,7 @@ class Attempt(Wire):
                 or (self.error_code, self.error_message)
                 != (self.zone_errors[0].error_code, self.zone_errors[0].error_message)
             ):
-                raise ValueError("Invalid partial result")
+                raise DetectorValidationError("Invalid partial result")
         return self
 
 
@@ -161,23 +167,23 @@ class Upload(Wire):
             or (self.snapshots_error_code is None) != complete
             or (self.snapshots_error_message is None) != complete
         ):
-            raise ValueError("Invalid upload state")
+            raise DetectorValidationError("Invalid upload state")
         if (files or self.artifact_errors) and self.artifact_errors.keys() != (
             {"raw", "annotated", "labels"} - files.keys()
         ):
-            raise ValueError("Missing or duplicate variants")
+            raise DetectorValidationError("Missing or duplicate variants")
         if (
             len({f.object_key for f in files.values()}) != len(files)
             or len({f.captured_at for f in files.values()}) > 1
         ):
-            raise ValueError("Inconsistent artifacts")
+            raise DetectorValidationError("Inconsistent artifacts")
         for variant, f in files.items():
             if (
                 f.variant != variant
                 or (variant == "labels") != (f.content_type.startswith("text/"))
                 or len(f.object_key.encode()) > 1024
             ):
-                raise ValueError("Invalid variant")
+                raise DetectorValidationError("Invalid variant")
         return self
 
 

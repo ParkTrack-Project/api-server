@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..request_logging import annotate, record_error
 from ..db_models import GlobalRole, PasswordResetToken, User
 from ..dependencies import (
     JWT_EXPIRE_SECONDS,
@@ -144,7 +145,7 @@ def _send_password_reset_email(email: str, token: str) -> bool:
                 smtp.send_message(message)
         return True
     except Exception as exc:
-        print(f"Password reset email failed: {exc}")
+        record_error(exc, "PASSWORD_RESET_EMAIL_FAILED")
         return False
 
 # ---------------------------------------------------------------------------
@@ -184,6 +185,7 @@ def login(body: LoginRequest, db: Annotated[Session, Depends(get_db)]):
     user = db.query(User).filter(User.email == body.login).one_or_none()
 
     if user is None or not verify_password(body.password, user.hashed_password):
+        annotate(reason="unknown_login" if user is None else "incorrect_password")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"error_description": "Invalid login or password"},

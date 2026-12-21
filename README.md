@@ -16,6 +16,20 @@ Backend для ParkTrack: авторизация, пользователи, па
 - Admin: агрегированные админские представления для мониторинга.
 - System: health-check и версия API.
 
+## Журнал HTTP-запросов
+
+API пишет в stderr одну JSON-строку по завершении каждого запроса, включая выдачу файлов и ответы с ошибками. При ручном запуске передавайте Uvicorn флаг `--no-access-log`, как в Dockerfile. Иначе Uvicorn дополнительно выведет исходный URL с параметрами запроса.
+
+Сервер создаёт новый `request_id` и возвращает его в заголовке `X-Request-ID`. Сохраните этот заголовок на стороне детектора, чтобы найти запрос в логах. Для POST /api/v1/detections можно также искать по корректному `attempt_id`.
+
+В записи есть время UTC, метод, шаблон маршрута, статус и длительность в миллисекундах. Обычные ответы имеют уровень INFO, отказы 4xx и внутренние предупреждения — WARNING, ошибки 5xx — ERROR. При исключениях смотрите `exceptions` с типами, местами вызова и SQLSTATE при наличии. Для 422 смотрите `validation_errors` (первые 20 нарушений) и `validation_error_count`. Например, если в успешной попытке нет общего времени детекции, часть записи выглядит так
+
+```json
+{"status":422,"error_code":"VALIDATION_ERROR","validation_errors":[{"loc":["body"],"type":"value_error","reason":"timings_ms.detection_total is required for results"}]}
+```
+
+Журнал не копирует тела запросов и ответов, заголовки авторизации, значения полей валидации, SQL и произвольный текст исключений. В `annotate()` передавайте только заранее заданные причины и проверенные идентификаторы. Ограничьте доступ к журналу, поскольку он содержит внутренние детали реализации.
+
 ## Основные маршруты
 
 Все бизнес-ручки доступны под базовым префиксом:
@@ -126,7 +140,7 @@ docker compose up -d postgres
 docker compose up migrate
 
 $env:DATABASE_URL = "postgresql://user:Passw0rd@localhost:5252/cars_db?sslmode=disable"
-uvicorn src.main:app --host 0.0.0.0 --port 8000
+uvicorn src.main:app --host 0.0.0.0 --port 8000 --no-access-log
 ```
 
 После запуска проверьте:
@@ -198,7 +212,7 @@ docker compose up migrate
 
 ```powershell
 $env:DATABASE_URL = "postgresql://user:Passw0rd@localhost:5252/cars_db?sslmode=disable"
-uvicorn src.main:app --host 0.0.0.0 --port 8000
+uvicorn src.main:app --host 0.0.0.0 --port 8000 --no-access-log
 ```
 
 4. Проверить health/version:

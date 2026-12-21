@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..request_logging import annotate
 from ..db_models import (
     Camera,
     Forecast,
@@ -339,6 +340,7 @@ def _assert_owner_or_admin(route: Route, current_user: User) -> None:
 
 
 def _provider_unavailable(exc: RoutingProviderError) -> HTTPException:
+    annotate(reason=exc.reason)
     return HTTPException(
         status.HTTP_503_SERVICE_UNAVAILABLE,
         detail={"error_description": str(exc)},
@@ -549,7 +551,7 @@ def _geoapify_matrix(
             reason = "provider_matrix_distance_limit"
         raise RoutingProviderError(
             f"Geoapify Route Matrix API rejected request: "
-            f"HTTP {response.status_code}: {response_preview}",
+            f"HTTP {response.status_code}",
             reason=reason,
         )
 

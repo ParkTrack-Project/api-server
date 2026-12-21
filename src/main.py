@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .routers import auth, users, partners, cameras, zones, admin, analytics, sources, occupancy, forecasts, routing, weather
 from .routers import attempts, metrics
 from .database import engine
+from .request_logging import install_request_logging
 from .services.detection_exports import start_export_worker
 
 
@@ -56,12 +57,14 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=[
         "Content-Disposition",
+        "X-Request-ID",
         "X-Detection-Run-Id",
         "X-Snapshot-Captured-At",
         "X-Snapshot-Variant",
     ],
     allow_credentials=True,
 )
+install_request_logging(app)
 
 # ---------------------------------------------------------------------------
 # Роутеры. Все пути идут под /api/v1 согласно контракту.

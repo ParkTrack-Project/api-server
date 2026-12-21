@@ -1,7 +1,7 @@
 """Endpoints used by the detector, independent of the admin analytics API."""
 
 import json
-import logging
+import re
 from threading import Lock
 from typing import Annotated
 
@@ -13,6 +13,7 @@ from sqlalchemy.exc import OperationalError, TimeoutError, IntegrityError
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..request_logging import annotate, record_error
 from ..db_models import User
 from ..dependencies import require, is_api_token_authenticated
 from ..schemas.attempts import Attempt, Receipt, Upload
@@ -38,6 +39,7 @@ def reject(status, detail=None, headers=None):
     if not isinstance(detail, dict) or not detail.get("error_code"):
         code = CODES.get(status, "INTERNAL_ERROR")
         detail = dict(error_code=code, error_description=code.replace("_", " ").capitalize())
+    annotate(error_code=detail["error_code"])
     return JSONResponse({"detail": detail}, status_code=status, headers=headers)
 
 
@@ -63,23 +65,39 @@ class DetectorRoute(APIRoute):
                         request._json = json.loads(buf.decode("utf8"))
                     except (ValueError, RecursionError):
                         fail(400, "INVALID_JSON")
+                    data = request._json
+                    if isinstance(data, dict):
+                        attempt = data.get("attempt_id")
+                        if isinstance(attempt, str) and re.fullmatch(
+                            r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", attempt
+                        ):
+                            annotate(attempt_id=attempt)
+                        camera = data.get("camera_id")
+                        if type(camera) is int and 0 < camera <= 2147483647:
+                            annotate(camera_id=camera)
                     if b"\\u0000" in buf:
+                        annotate(reason="nul_character")
                         fail(422, "VALIDATION_ERROR")
                 else:
                     if request.query_params:
+                        annotate(reason="unexpected_query")
                         fail(422, "VALIDATION_ERROR")
                     async for chunk in request.stream():
                         if chunk:
+                            annotate(reason="unexpected_body")
                             fail(422, "VALIDATION_ERROR")
                 response = await handler(request)
             except HTTPException as exc:
+                record_error(exc)
                 response = reject(exc.status_code, exc.detail, exc.headers)
-            except RequestValidationError:
+            except RequestValidationError as exc:
+                record_error(exc)
                 response = reject(422)
-            except (OperationalError, TimeoutError):
+            except (OperationalError, TimeoutError) as exc:
+                record_error(exc)
                 response = reject(503)
             except Exception as exc:
-                logging.getLogger(__name__).error("Detector request failed: %s", type(exc).__name__)
+                record_error(exc)
                 response = reject(500)
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -127,6 +145,7 @@ def next_camera(user: Annotated[User, require("cameras.view")], db: Db):
             return Response(status_code=204)
         task = config[0]
         cursor = task["camera_id"]
+        annotate(camera_id=cursor)
     response = JSONResponse(task) if len(task["zones"]) <= 128 else None
     if response is None or len(response.body) > 524288:
         report("next", "CAMERA_TASK_TOO_LARGE", task["camera_id"])
@@ -164,6 +183,7 @@ def post_attempt(body: Attempt, user: Writer, db: Db, response: Response):
         fail(403, "FORBIDDEN")
     user_id = user.user_id
     rid, response.status_code = transaction(db, lambda: save_attempt(db, body, user_id))
+    annotate(detection_run_id=rid)
     return Receipt(detection_run_id=rid)
 
 
